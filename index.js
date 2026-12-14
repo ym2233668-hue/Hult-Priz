@@ -27,8 +27,10 @@ async function sbFetch(env, path, options = {}) {
       ...(options.headers || {})
     }
   });
-  if (!res.ok) return null;
   const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`Supabase ${res.status}: ${text}`);
+  }
   return text ? JSON.parse(text) : null;
 }
 
@@ -45,7 +47,7 @@ async function getState(env, tgId) {
 async function setState(env, tgId, step, data = {}) {
   await sbFetch(env, 'hp_states', {
     method: 'POST',
-    prefer: 'resolution=merge-duplicates',
+    prefer: 'resolution=merge-duplicates,return=representation',
     body: JSON.stringify({ telegram_id: tgId, step, data, updated_at: new Date().toISOString() })
   });
 }
@@ -56,17 +58,19 @@ async function clearState(env, tgId) {
 
 // --- دوال Telegram API ---
 async function tgCall(env, method, payload) {
-  return fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
+  const res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload)
   });
+  return res.json();
 }
 
 function isAdminOrOwner(user, tgId, ownerId) {
   return tgId === ownerId || (user && ['admin', 'owner'].includes(user.role) && user.status === 'active');
 }
 
+// كيبورد دائم الظهور للمستخدم
 function getMainKeyboard(user, tgId, ownerId) {
   if (!user || user.status !== 'active') {
     return {
@@ -74,7 +78,8 @@ function getMainKeyboard(user, tgId, ownerId) {
         [{ text: '🆔 الحصول على الـ ID الخاص بي' }],
         [{ text: '🔄 تحديث حالة الحساب' }]
       ],
-      resize_keyboard: true
+      resize_keyboard: true,
+      is_persistent: true
     };
   }
 
@@ -91,20 +96,17 @@ function getMainKeyboard(user, tgId, ownerId) {
     keyboard.push([{ text: '📊 إحصائيات التخصصات' }]);
   }
 
-  return { keyboard, resize_keyboard: true };
+  return { keyboard, resize_keyboard: true, is_persistent: true };
 }
 
-// --- نقطة الدخول الرئيسية لـ Cloudflare Worker ---
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const OWNER_ID = Number(env.OWNER_ID);
 
-    // مسار لتفعيل الـ Webhook تلقائياً عند فتحه في المتصفح
     if (url.pathname === '/setup') {
       const webhookUrl = `${url.origin}/webhook`;
-      const res = await tgCall(env, 'setWebhook', { url: webhookUrl });
-      const result = await res.json();
+      const result = await tgCall(env, 'setWebhook', { url: webhookUrl });
       return new Response(JSON.stringify({ webhookUrl, telegramResponse: result }, null, 2), {
         headers: { 'Content-Type': 'application/json' }
       });
@@ -117,7 +119,7 @@ export default {
     try {
       const update = await request.json();
 
-      // 1. معالجة الأزرار (Callback Queries)
+      // 1. معالجة الأزرار المدمجة (Inline Buttons)
       if (update.callback_query) {
         const cb = update.callback_query;
         const tgId = cb.from.id;
@@ -127,7 +129,6 @@ export default {
 
         await tgCall(env, 'answerCallbackQuery', { callback_query_id: cb.id });
 
-        // اختيار الفرقة الدراسية عند التسجيل
         if (data.startsWith('reg_year_')) {
           const state = await getState(env, tgId);
           if (!state || state.step !== 'ACADEMIC_YEAR') return new Response('OK');
@@ -149,7 +150,6 @@ export default {
           return new Response('OK');
         }
 
-        // اختيار التخصص وحفظ العضو كـ Member Pending
         if (data.startsWith('reg_dept_')) {
           const state = await getState(env, tgId);
           if (!state || state.step !== 'DEPARTMENT') return new Response('OK');
@@ -190,11 +190,10 @@ export default {
 
           await tgCall(env, 'sendMessage', {
             chat_id: chatId,
-            text: 'استخدم القائمة بالأسفل للحصول على الـ ID الخاص بك أو تحديث الحالة:',
+            text: 'القائمة السفلية جاهزة دائماً لطلب الـ ID أو تحديث الحالة 👇',
             reply_markup: getMainKeyboard(newUser, tgId, OWNER_ID)
           });
 
-          // إشعار فوري للأونر والأدمنز
           const admins = await sbFetch(env, 'hp_users?role=in.(admin,owner)&status=eq.active&select=telegram_id');
           const notifyIds = new Set([OWNER_ID, ...(admins || []).map(a => a.telegram_id)]);
 
@@ -229,7 +228,6 @@ export default {
           return new Response('OK');
         }
 
-        // تفعيل كـ Member
         if (data.startsWith('approve_') && data.endsWith('_member')) {
           const admin = await getUser(env, tgId);
           if (!isAdminOrOwner(admin, tgId, OWNER_ID)) return new Response('OK');
@@ -255,7 +253,7 @@ export default {
                 `🎉 **تم تفعيل حسابك في Hult Prize BATU!**\n` +
                 `• **الرتبة:** عضو (Member)\n` +
                 `• **التخصص:** ${DEPARTMENTS[u.department]}\n\n` +
-                `يمكنك الآن استخدام القائمة بالأسفل 👇`,
+                `تم تحديث القائمة بالأسفل 👇`,
               parse_mode: 'Markdown',
               reply_markup: getMainKeyboard(u, targetId, OWNER_ID)
             });
@@ -263,7 +261,6 @@ export default {
           return new Response('OK');
         }
 
-        // ترقية إلى Leader / Supervisor / Head / Admin
         if (data.startsWith('promote_')) {
           const admin = await getUser(env, tgId);
           if (!isAdminOrOwner(admin, tgId, OWNER_ID)) return new Response('OK');
@@ -292,7 +289,7 @@ export default {
                 text:
                   `🎉 **مبروك يا ${u.full_name}!**\n\n` +
                   `تم ترقيتك لرتبة **${ROLES_AR[newRole]}** في تخصص **${DEPARTMENTS[u.department]}**.\n` +
-                  `تم تحديث صلاحياتك في القائمة بالأسفل 👇`,
+                  `تم فتح صلاحياتك الجديدة في القائمة بالأسفل 👇`,
                 parse_mode: 'Markdown',
                 reply_markup: getMainKeyboard(u, targetId, OWNER_ID)
               });
@@ -304,12 +301,12 @@ export default {
           await tgCall(env, 'sendMessage', {
             chat_id: chatId,
             text: `اكتب الآن **اسم التيم** الذي سيتولاه هذا العضو كـ **${ROLES_AR[newRole]}** (مثال: Team A أو Team 1):`,
-            parse_mode: 'Markdown'
+            parse_mode: 'Markdown',
+            reply_markup: getMainKeyboard(admin, tgId, OWNER_ID)
           });
           return new Response('OK');
         }
 
-        // رفض وحذف الطلب
         if (data.startsWith('reject_')) {
           const admin = await getUser(env, tgId);
           if (!isAdminOrOwner(admin, tgId, OWNER_ID)) return new Response('OK');
@@ -328,14 +325,13 @@ export default {
         return new Response('OK');
       }
 
-      // 2. معالجة الرسائل النصية
+      // 2. معالجة الرسائل النصية والزراير الدائمة
       if (update.message && update.message.text) {
         const msg = update.message;
         const tgId = msg.from.id;
         const chatId = msg.chat.id;
         const text = msg.text.trim();
 
-        // أمر /start
         if (text === '/start') {
           await clearState(env, tgId);
           let user = await getUser(env, tgId);
@@ -360,7 +356,11 @@ export default {
 
           if (user) {
             if (user.status === 'suspended') {
-              await tgCall(env, 'sendMessage', { chat_id: chatId, text: '⛔ تم إيقاف حسابك مؤقتاً. تواصل مع الإدارة.' });
+              await tgCall(env, 'sendMessage', {
+                chat_id: chatId,
+                text: '⛔ تم إيقاف حسابك مؤقتاً. تواصل مع الإدارة.',
+                reply_markup: getMainKeyboard(user, tgId, OWNER_ID)
+              });
               return new Response('OK');
             }
             if (user.status === 'pending') {
@@ -369,7 +369,7 @@ export default {
                 text:
                   `أهلاً بك يا **${user.full_name}** 👋\n` +
                   `حسابك مسجل كـ **Member** في تخصص **${DEPARTMENTS[user.department] || user.department}** وفي انتظار تفعيل الإدارة.\n\n` +
-                  `لو الإدارة طلبت منك الـ ID الخاص بك، اضغط على الزرار بالأسفل 👇`,
+                  `اضغط على زرار **🆔 الحصول على الـ ID الخاص بي** بالأسفل لإرساله للإدارة 👇`,
                 parse_mode: 'Markdown',
                 reply_markup: getMainKeyboard(user, tgId, OWNER_ID)
               });
@@ -395,18 +395,18 @@ export default {
             chat_id: chatId,
             text:
               'أهلاً بك في بوت **Hult Prize BATU** 🚀💜\n' +
-              'لإتمام تسجيلك في التيم، من فضلك اكتب **اسمك الثلاثي** بالكامل:',
+              'لإتمام تسجيلك في التيم، من فضلك اكتب **اسمك الثلاثي** بالكامل:\n\n' +
+              '*(الزراير ظاهرة بالأسفل في أي وقت لو احتجت الـ ID)*',
             parse_mode: 'Markdown',
-            reply_markup: { remove_keyboard: true }
+            reply_markup: getMainKeyboard(null, tgId, OWNER_ID)
           });
           return new Response('OK');
         }
 
-        // زرار الـ ID
         if (text === '🆔 الحصول على الـ ID الخاص بي' || text === '/id') {
           const user = await getUser(env, tgId);
           const statusText = !user
-            ? 'غير مسجل بعد (اضغط /start)'
+            ? 'قيد التسجيل أو غير مسجل بعد'
             : user.status === 'active'
             ? `مفعّل ✅ (${ROLES_AR[user.role]})`
             : 'في انتظار التفعيل ⏳';
@@ -424,11 +424,14 @@ export default {
           return new Response('OK');
         }
 
-        // تحديث حالة الحساب
         if (text === '🔄 تحديث حالة الحساب') {
           const user = await getUser(env, tgId);
           if (!user) {
-            await tgCall(env, 'sendMessage', { chat_id: chatId, text: 'اضغط /start للتسجيل أولاً.' });
+            await tgCall(env, 'sendMessage', {
+              chat_id: chatId,
+              text: 'لم يكتمل تسجيلك بعد. أرسل اسمك الثلاثي أو اضغط /start للبدء.',
+              reply_markup: getMainKeyboard(null, tgId, OWNER_ID)
+            });
             return new Response('OK');
           }
           if (user.status === 'active') {
@@ -448,7 +451,6 @@ export default {
           return new Response('OK');
         }
 
-        // بياناتي ورتبتي
         if (text === '👤 بياناتي ورتبتي') {
           const user = await getUser(env, tgId);
           if (!user || user.status !== 'active') return new Response('OK');
@@ -470,7 +472,6 @@ export default {
           return new Response('OK');
         }
 
-        // عرض نطاق الفريق
         if (text === '👥 عرض نطاق فريقي') {
           const user = await getUser(env, tgId);
           if (!user || user.status !== 'active') return new Response('OK');
@@ -488,7 +489,11 @@ export default {
 
           const members = await sbFetch(env, `${query}&order=role.asc`);
           if (!members || members.length === 0) {
-            await tgCall(env, 'sendMessage', { chat_id: chatId, text: 'لا يوجد أعضاء مسجلون في نطاقك حالياً.' });
+            await tgCall(env, 'sendMessage', {
+              chat_id: chatId,
+              text: 'لا يوجد أعضاء مسجلون في نطاقك حالياً.',
+              reply_markup: getMainKeyboard(user, tgId, OWNER_ID)
+            });
             return new Response('OK');
           }
 
@@ -499,19 +504,23 @@ export default {
           await tgCall(env, 'sendMessage', {
             chat_id: chatId,
             text: `👥 **الأعضاء في نطاق صلاحياتك (${members.length}):**\n\n${list}`,
-            parse_mode: 'Markdown'
+            parse_mode: 'Markdown',
+            reply_markup: getMainKeyboard(user, tgId, OWNER_ID)
           });
           return new Response('OK');
         }
 
-        // طلبات الانتظار
         if (text === '⏳ طلبات الانتظار') {
           const admin = await getUser(env, tgId);
           if (!isAdminOrOwner(admin, tgId, OWNER_ID)) return new Response('OK');
 
           const pendingUsers = await sbFetch(env, 'hp_users?status=eq.pending&limit=10');
           if (!pendingUsers || pendingUsers.length === 0) {
-            await tgCall(env, 'sendMessage', { chat_id: chatId, text: '✅ لا توجد طلبات معلّقة حالياً.' });
+            await tgCall(env, 'sendMessage', {
+              chat_id: chatId,
+              text: '✅ لا توجد طلبات معلّقة حالياً.',
+              reply_markup: getMainKeyboard(admin, tgId, OWNER_ID)
+            });
             return new Response('OK');
           }
 
@@ -545,7 +554,6 @@ export default {
           return new Response('OK');
         }
 
-        // تفعيل / ترقية بالـ ID
         if (text === '⚡ تفعيل / ترقية بالـ ID') {
           const admin = await getUser(env, tgId);
           if (!isAdminOrOwner(admin, tgId, OWNER_ID)) return new Response('OK');
@@ -554,12 +562,12 @@ export default {
           await tgCall(env, 'sendMessage', {
             chat_id: chatId,
             text: 'أرسل الآن **الـ Telegram ID** الخاص بالعضو المراد تفعيله أو ترقيته:',
-            parse_mode: 'Markdown'
+            parse_mode: 'Markdown',
+            reply_markup: getMainKeyboard(admin, tgId, OWNER_ID)
           });
           return new Response('OK');
         }
 
-        // إحصائيات التخصصات
         if (text === '📊 إحصائيات التخصصات') {
           const admin = await getUser(env, tgId);
           if (!isAdminOrOwner(admin, tgId, OWNER_ID)) return new Response('OK');
@@ -576,25 +584,32 @@ export default {
           await tgCall(env, 'sendMessage', {
             chat_id: chatId,
             text: `📊 **إحصائيات التخصصات في Hult Prize BATU:**\n\n${lines.join('\n')}`,
-            parse_mode: 'Markdown'
+            parse_mode: 'Markdown',
+            reply_markup: getMainKeyboard(admin, tgId, OWNER_ID)
           });
           return new Response('OK');
         }
 
-        // خطوات المحادثة التفاعلية (State Machine)
+        // خطوات المحادثة التفاعلية
         const state = await getState(env, tgId);
         if (!state) return new Response('OK');
 
         if (state.step === 'FULL_NAME') {
-          if (text.split(' ').length < 2) {
-            await tgCall(env, 'sendMessage', { chat_id: chatId, text: '⚠️ من فضلك اكتب اسمك الثلاثي بشكل صحيح:' });
+          const parts = text.split(/\s+/).filter(Boolean);
+          if (parts.length < 2) {
+            await tgCall(env, 'sendMessage', {
+              chat_id: chatId,
+              text: '⚠️ من فضلك اكتب اسمك الثلاثي بشكل صحيح:',
+              reply_markup: getMainKeyboard(null, tgId, OWNER_ID)
+            });
             return new Response('OK');
           }
           await setState(env, tgId, 'PHONE', { full_name: text });
           await tgCall(env, 'sendMessage', {
             chat_id: chatId,
             text: '📱 ممتاز! اكتب الآن **رقم تليفونك** (يفضل عليه واتساب):',
-            parse_mode: 'Markdown'
+            parse_mode: 'Markdown',
+            reply_markup: getMainKeyboard(null, tgId, OWNER_ID)
           });
           return new Response('OK');
         }
@@ -603,7 +618,8 @@ export default {
           if (!/^[0-9+]{10,15}$/.test(text)) {
             await tgCall(env, 'sendMessage', {
               chat_id: chatId,
-              text: '⚠️ رقم التليفون غير صحيح، اكتب الرقم بالأرقام فقط (مثال: 01012345678):'
+              text: '⚠️ رقم التليفون غير صحيح، اكتب الرقم بالأرقام فقط (مثال: 01012345678):',
+              reply_markup: getMainKeyboard(null, tgId, OWNER_ID)
             });
             return new Response('OK');
           }
@@ -708,6 +724,16 @@ export default {
       }
     } catch (err) {
       console.error(err);
+      try {
+        const update = await request.clone().json();
+        const chatId = update?.message?.chat?.id || update?.callback_query?.message?.chat?.id;
+        if (chatId) {
+          await tgCall(env, 'sendMessage', {
+            chat_id: chatId,
+            text: `⚠️ حدث خطأ أثناء المعالجة: ${err.message}`
+          });
+        }
+      } catch (_) {}
     }
 
     return new Response('OK', { status: 200 });
