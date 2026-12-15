@@ -15,6 +15,9 @@ const ROLES_AR = {
   owner: 'الأونر (Owner)'
 };
 
+const USER_SELECT =
+  'telegram_id,username,full_name,phone,academic_year,department,team_name,role,status,leader_id,supervisor_id,head_id,warnings_count';
+
 function getConfig(env) {
   return {
     botToken: (env.BOT_TOKEN || '').trim(),
@@ -43,34 +46,36 @@ async function sbFetch(cfg, path, options = {}) {
 }
 
 async function getUser(cfg, tgId) {
-  const data = await sbFetch(cfg, `hp_users?telegram_id=eq.${tgId}&limit=1`);
+  const data = await sbFetch(cfg, `hp_users?telegram_id=eq.${tgId}&select=${USER_SELECT}&limit=1`);
   return data && data.length ? data[0] : null;
 }
 
 async function searchUsersByName(cfg, queryName, department = null) {
   const clean = queryName.trim();
   if (!clean) return [];
-  let path = `hp_users?full_name=ilike.*${encodeURIComponent(clean)}*&limit=8`;
+  let path = `hp_users?full_name=ilike.*${encodeURIComponent(clean)}*&select=${USER_SELECT}&limit=8`;
   if (department) {
     path += `&department=eq.${encodeURIComponent(department)}`;
   }
   const res = await sbFetch(cfg, path);
   if ((!res || res.length === 0) && department) {
-    // بحث عام في كل التخصصات لو مش موجود في نفس التخصص
-    return (await sbFetch(cfg, `hp_users?full_name=ilike.*${encodeURIComponent(clean)}*&limit=8`)) || [];
+    return (
+      (await sbFetch(cfg, `hp_users?full_name=ilike.*${encodeURIComponent(clean)}*&select=${USER_SELECT}&limit=8`)) ||
+      []
+    );
   }
   return res || [];
 }
 
 async function getState(cfg, tgId) {
-  const data = await sbFetch(cfg, `hp_states?telegram_id=eq.${tgId}&limit=1`);
+  const data = await sbFetch(cfg, `hp_states?telegram_id=eq.${tgId}&select=telegram_id,step,data&limit=1`);
   return data && data.length ? data[0] : null;
 }
 
 async function setState(cfg, tgId, step, data = {}) {
   await sbFetch(cfg, 'hp_states', {
     method: 'POST',
-    prefer: 'resolution=merge-duplicates,return=representation',
+    prefer: 'resolution=merge-duplicates,return=minimal',
     body: JSON.stringify({
       telegram_id: tgId,
       step,
@@ -81,7 +86,10 @@ async function setState(cfg, tgId, step, data = {}) {
 }
 
 async function clearState(cfg, tgId) {
-  await sbFetch(cfg, `hp_states?telegram_id=eq.${tgId}`, { method: 'DELETE' });
+  await sbFetch(cfg, `hp_states?telegram_id=eq.${tgId}`, {
+    method: 'DELETE',
+    prefer: 'return=minimal'
+  });
 }
 
 async function tgCall(cfg, method, payload) {
@@ -93,14 +101,99 @@ async function tgCall(cfg, method, payload) {
   return res.json();
 }
 
+async function tgSendSafe(cfg, payload) {
+  let res = await tgCall(cfg, 'sendMessage', payload);
+  if (res && !res.ok && res.parameters && res.parameters.retry_after) {
+    const waitMs = (Number(res.parameters.retry_after) + 1) * 1000;
+    await new Promise(resolve => setTimeout(resolve, waitMs));
+    res = await tgCall(cfg, 'sendMessage', payload);
+  }
+  return res;
+}
+
+async function sendLongMessage(cfg, chatId, text, replyMarkup = null) {
+  const maxLen = 3800;
+  if (text.length <= maxLen) {
+    const payload = { chat_id: chatId, text, parse_mode: 'Markdown' };
+    if (replyMarkup) payload.reply_markup = replyMarkup;
+    return tgSendSafe(cfg, payload);
+  }
+  const lines = text.split('\n');
+  let chunk = '';
+  for (let i = 0; i < lines.length; i++) {
+    if ((chunk + '\n' + lines[i]).length > maxLen) {
+      await tgSendSafe(cfg, { chat_id: chatId, text: chunk, parse_mode: 'Markdown' });
+      chunk = lines[i];
+    } else {
+      chunk = chunk ? chunk + '\n' + lines[i] : lines[i];
+    }
+  }
+  if (chunk) {
+    const payload = { chat_id: chatId, text: chunk, parse_mode: 'Markdown' };
+    if (replyMarkup) payload.reply_markup = replyMarkup;
+    await tgSendSafe(cfg, payload);
+  }
+}
+
+// إرسال على دفعات متوازية لتحمل الأعداد الكبيرة بدون ضرب Rate Limit تليجرام
+async function sendInBatches(cfg, chatIds, buildPayload, batchSize = 15, delayMs = 650) {
+  const uniqueIds = Array.from(new Set((chatIds || []).filter(Boolean)));
+  let sentCount = 0;
+
+  for (let i = 0; i < uniqueIds.length; i += batchSize) {
+    const slice = uniqueIds.slice(i, i + batchSize);
+    const results = await Promise.all(
+      slice.map(id => tgSendSafe(cfg, { chat_id: id, ...buildPayload(id) }))
+    );
+    for (const r of results) {
+      if (r && r.ok) sentCount++;
+    }
+    if (i + batchSize < uniqueIds.length) {
+      await new Promise(resolve => setTimeout(resolve, delayMs));
+    }
+  }
+
+  return sentCount;
+}
+
 function isAdminOrOwner(user, tgId, ownerId) {
   return (ownerId && tgId === ownerId) || (user && ['admin', 'owner'].includes(user.role) && user.status === 'active');
+}
+
+function canLinkTeams(user, tgId, ownerId) {
+  return isAdminOrOwner(user, tgId, ownerId) || (user && user.role === 'supervisor' && user.status === 'active');
+}
+
+function canIssueWarnings(user, tgId, ownerId) {
+  return (
+    isAdminOrOwner(user, tgId, ownerId) ||
+    (user && ['leader', 'supervisor', 'head'].includes(user.role) && user.status === 'active')
+  );
+}
+
+async function notifyAdminsAndOwner(cfg, text, replyMarkup = null) {
+  const admins = await sbFetch(cfg, 'hp_users?role=in.(admin,owner)&status=eq.active&select=telegram_id');
+  const notifyIds = [cfg.ownerId, ...(admins || []).map(a => a.telegram_id)].filter(Boolean);
+  await sendInBatches(cfg, notifyIds, () => {
+    const payload = { text, parse_mode: 'Markdown' };
+    if (replyMarkup) payload.reply_markup = replyMarkup;
+    return payload;
+  });
+}
+
+async function notifyDepartmentHeads(cfg, department, text, excludeId = null) {
+  const heads = await sbFetch(
+    cfg,
+    `hp_users?department=eq.${encodeURIComponent(department)}&role=eq.head&status=eq.active&select=telegram_id`
+  );
+  const ids = (heads || []).map(h => h.telegram_id).filter(id => !excludeId || id !== excludeId);
+  await sendInBatches(cfg, ids, () => ({ text, parse_mode: 'Markdown' }));
 }
 
 async function findDeptHeadId(cfg, department) {
   const heads = await sbFetch(
     cfg,
-    `hp_users?department=eq.${encodeURIComponent(department)}&role=eq.head&status=eq.active&limit=1`
+    `hp_users?department=eq.${encodeURIComponent(department)}&role=eq.head&status=eq.active&select=telegram_id&limit=1`
   );
   return heads && heads[0] ? heads[0].telegram_id : null;
 }
@@ -110,7 +203,7 @@ async function syncTeamHierarchy(cfg, { department, teamName, leaderId, supervis
 
   await sbFetch(cfg, 'hp_teams', {
     method: 'POST',
-    prefer: 'resolution=merge-duplicates,return=representation',
+    prefer: 'resolution=merge-duplicates,return=minimal',
     body: JSON.stringify({
       department,
       team_name: teamName,
@@ -120,30 +213,41 @@ async function syncTeamHierarchy(cfg, { department, teamName, leaderId, supervis
     })
   });
 
+  const tasks = [];
+
   if (resolvedHeadId) {
-    await sbFetch(cfg, `hp_users?telegram_id=eq.${resolvedHeadId}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ role: 'head', department, status: 'active' })
-    });
+    tasks.push(
+      sbFetch(cfg, `hp_users?telegram_id=eq.${resolvedHeadId}`, {
+        method: 'PATCH',
+        prefer: 'return=minimal',
+        body: JSON.stringify({ role: 'head', department, status: 'active' })
+      })
+    );
   }
 
   if (leaderId) {
     const patchLeader = { role: 'leader', department, team_name: teamName, status: 'active' };
     if (resolvedHeadId) patchLeader.head_id = resolvedHeadId;
     if (supervisorId) patchLeader.supervisor_id = supervisorId;
-    await sbFetch(cfg, `hp_users?telegram_id=eq.${leaderId}`, {
-      method: 'PATCH',
-      body: JSON.stringify(patchLeader)
-    });
+    tasks.push(
+      sbFetch(cfg, `hp_users?telegram_id=eq.${leaderId}`, {
+        method: 'PATCH',
+        prefer: 'return=minimal',
+        body: JSON.stringify(patchLeader)
+      })
+    );
   }
 
   if (supervisorId) {
     const patchSup = { role: 'supervisor', department, team_name: teamName, status: 'active' };
     if (resolvedHeadId) patchSup.head_id = resolvedHeadId;
-    await sbFetch(cfg, `hp_users?telegram_id=eq.${supervisorId}`, {
-      method: 'PATCH',
-      body: JSON.stringify(patchSup)
-    });
+    tasks.push(
+      sbFetch(cfg, `hp_users?telegram_id=eq.${supervisorId}`, {
+        method: 'PATCH',
+        prefer: 'return=minimal',
+        body: JSON.stringify(patchSup)
+      })
+    );
   }
 
   const patchMembers = {};
@@ -152,26 +256,89 @@ async function syncTeamHierarchy(cfg, { department, teamName, leaderId, supervis
   if (resolvedHeadId) patchMembers.head_id = resolvedHeadId;
 
   if (Object.keys(patchMembers).length > 0) {
-    await sbFetch(
-      cfg,
-      `hp_users?department=eq.${encodeURIComponent(department)}&team_name=eq.${encodeURIComponent(teamName)}&role=eq.member`,
-      {
-        method: 'PATCH',
-        body: JSON.stringify(patchMembers)
-      }
+    tasks.push(
+      sbFetch(
+        cfg,
+        `hp_users?department=eq.${encodeURIComponent(department)}&team_name=eq.${encodeURIComponent(teamName)}&role=eq.member`,
+        {
+          method: 'PATCH',
+          prefer: 'return=minimal',
+          body: JSON.stringify(patchMembers)
+        }
+      )
     );
   }
+
+  await Promise.all(tasks);
 }
 
 async function linkDepartmentToHead(cfg, department, headId) {
-  await sbFetch(cfg, `hp_users?department=eq.${encodeURIComponent(department)}&role=neq.head`, {
-    method: 'PATCH',
-    body: JSON.stringify({ head_id: headId })
+  await Promise.all([
+    sbFetch(cfg, `hp_users?department=eq.${encodeURIComponent(department)}&role=neq.head`, {
+      method: 'PATCH',
+      prefer: 'return=minimal',
+      body: JSON.stringify({ head_id: headId })
+    }),
+    sbFetch(cfg, `hp_teams?department=eq.${encodeURIComponent(department)}`, {
+      method: 'PATCH',
+      prefer: 'return=minimal',
+      body: JSON.stringify({ head_id: headId })
+    })
+  ]);
+}
+
+async function getScopedUsers(cfg, user, tgId) {
+  let query = `hp_users?status=eq.active&select=${USER_SELECT}`;
+  if (user.role === 'leader') {
+    query += `&department=eq.${encodeURIComponent(user.department)}&team_name=eq.${encodeURIComponent(user.team_name)}`;
+  } else if (user.role === 'supervisor') {
+    query += `&department=eq.${encodeURIComponent(user.department)}&or=(supervisor_id.eq.${tgId},telegram_id.eq.${tgId})`;
+  } else if (user.role === 'head') {
+    query += `&department=eq.${encodeURIComponent(user.department)}`;
+  } else if (!['admin', 'owner'].includes(user.role)) {
+    return [];
+  }
+  return (await sbFetch(cfg, `${query}&order=department.asc,team_name.asc,role.asc`)) || [];
+}
+
+async function getWarningHistory(cfg, targetTelegramId) {
+  return (
+    (await sbFetch(
+      cfg,
+      `hp_warnings?target_telegram_id=eq.${targetTelegramId}&select=id,team_name,warning_level,reason,created_at&order=created_at.desc&limit=25`
+    )) || []
+  );
+}
+
+function formatWarningHistory(targetUser, warnings) {
+  if (!warnings || warnings.length === 0) {
+    return (
+      `📜 **سجل تحذيرات الغياب — ${targetUser.full_name}**\n` +
+      `• **التخصص:** ${DEPARTMENTS[targetUser.department] || targetUser.department}\n` +
+      `• **التيم:** ${targetUser.team_name}\n` +
+      `• **الرصيد الحالي:** ${targetUser.warnings_count || 0} / 3\n\n` +
+      `✅ لا توجد تحذيرات غياب مسجلة لهذا العضو.`
+    );
+  }
+
+  const items = warnings.map((w, idx) => {
+    const dateStr = w.created_at ? new Date(w.created_at).toLocaleDateString('ar-EG') : 'غير محدد';
+    const levelIcon = w.warning_level === 1 ? '⚠️' : w.warning_level === 2 ? '🟠' : '🔴';
+    return (
+      `${idx + 1}. ${levelIcon} **تحذير مستوى (${w.warning_level} / 3)**\n` +
+      `   • **السبب:** ${w.reason}\n` +
+      `   • **التيم:** ${w.team_name} | **التاريخ:** ${dateStr}`
+    );
   });
-  await sbFetch(cfg, `hp_teams?department=eq.${encodeURIComponent(department)}`, {
-    method: 'PATCH',
-    body: JSON.stringify({ head_id: headId })
-  });
+
+  return (
+    `📜 **سجل تحذيرات الغياب الكامل — ${targetUser.full_name}**\n` +
+    `• **التخصص:** ${DEPARTMENTS[targetUser.department] || targetUser.department}\n` +
+    `• **التيم:** ${targetUser.team_name}\n` +
+    `• **الحالة الحالية:** ${targetUser.status} (${targetUser.warnings_count || 0} / 3)\n` +
+    `• **إجمالي السجلات:** ${warnings.length}\n\n` +
+    `${items.join('\n\n')}`
+  );
 }
 
 function getMainKeyboard(user, tgId, ownerId) {
@@ -194,35 +361,160 @@ function getMainKeyboard(user, tgId, ownerId) {
     keyboard.push([{ text: '📤 إرسال تشكيل تيمي للإدارة' }]);
   }
 
+  if (user.role === 'supervisor') {
+    keyboard.push([{ text: '🔗 ربط تيم في تخصصي' }]);
+  }
+
   if (['leader', 'supervisor', 'head', 'admin', 'owner'].includes(user.role)) {
-    keyboard.push([{ text: '👥 عرض نطاق فريقي' }, { text: '🏢 هيكلة تخصصي' }]);
+    keyboard.push([{ text: '⚠️ تحذير غياب' }, { text: '📜 سجل التحذيرات' }]);
+    keyboard.push([{ text: '👥 عرض نطاق فريقي' }, { text: '📞 دليل الأرقام' }]);
+    keyboard.push([{ text: '🏢 هيكلة تخصصي' }, { text: '📌 ملخص التيمات' }]);
   }
 
   if (isAdminOrOwner(user, tgId, ownerId)) {
-    keyboard.push([{ text: '🔍 ربط بالاسم والبحث' }, { text: '⚡ تفعيل / ترقية بالـ ID' }]);
-    keyboard.push([{ text: '⏳ طلبات الانتظار' }, { text: '📊 إحصائيات التخصصات' }]);
+    keyboard.push([{ text: '🔍 ربط بالاسم والبحث' }, { text: '🛠️ إدارة عضو / تيم' }]);
+    keyboard.push([{ text: '⚡ تفعيل / ترقية بالـ ID' }, { text: '⏳ طلبات الانتظار' }]);
+    keyboard.push([{ text: '📢 بث إعلان موجّه' }, { text: '📊 إحصائيات التخصصات' }]);
   }
 
   return { keyboard, resize_keyboard: true, is_persistent: true };
 }
 
-// دالة مساعدة لعرض نتائج البحث كأزرار اختيار
 async function sendSearchMatches(cfg, chatId, title, matches, callbackPrefix, extraButtons = []) {
   const inline_keyboard = matches.map(u => [
     {
-      text: `${u.full_name} (${DEPARTMENTS[u.department] || u.department} - ${u.role})`,
+      text: `${u.full_name} (${u.phone} - ${u.role})`,
       callback_data: `${callbackPrefix}_${u.telegram_id}`
     }
   ]);
   for (const row of extraButtons) {
     inline_keyboard.push(row);
   }
-  await tgCall(cfg, 'sendMessage', {
+  await tgSendSafe(cfg, {
     chat_id: chatId,
     text: title,
     parse_mode: 'Markdown',
     reply_markup: { inline_keyboard }
   });
+}
+
+async function showMemberManagementCard(cfg, chatId, targetUser) {
+  await tgSendSafe(cfg, {
+    chat_id: chatId,
+    text:
+      `🛠️ **إدارة العضو:**\n` +
+      `• **الاسم:** ${targetUser.full_name}\n` +
+      `• **التليفون:** \`${targetUser.phone}\`\n` +
+      `• **التخصص:** ${DEPARTMENTS[targetUser.department] || targetUser.department}\n` +
+      `• **التيم:** ${targetUser.team_name}\n` +
+      `• **الرتبة:** ${ROLES_AR[targetUser.role] || targetUser.role}\n` +
+      `• **الحالة:** ${targetUser.status}\n` +
+      `• **تحذيرات الغياب:** ${targetUser.warnings_count || 0} / 3\n` +
+      `• **الـ ID:** \`${targetUser.telegram_id}\``,
+    parse_mode: 'Markdown',
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: '🚚 نقل لتخصص / تيم', callback_data: `mgmt_move_${targetUser.telegram_id}` },
+          { text: '🎖️ تغيير الرتبة', callback_data: `mgmt_role_${targetUser.telegram_id}` }
+        ],
+        [
+          { text: '📜 سجل التحذيرات الكامل', callback_data: `whist_pick_${targetUser.telegram_id}` },
+          { text: '🔄 تصفير التحذيرات', callback_data: `mgmt_resetwarn_${targetUser.telegram_id}` }
+        ],
+        [
+          targetUser.status === 'suspended'
+            ? { text: '✅ إعادة تفعيل', callback_data: `mgmt_active_${targetUser.telegram_id}` }
+            : { text: '⛔ استبعاد / إيقاف', callback_data: `mgmt_suspend_${targetUser.telegram_id}` },
+          { text: '🗑️ حذف نهائي', callback_data: `mgmt_delete_${targetUser.telegram_id}` }
+        ]
+      ]
+    }
+  });
+}
+
+async function applyAbsenceWarning(cfg, issuer, targetUser, reason) {
+  const nextCount = Math.min(3, Number(targetUser.warnings_count || 0) + 1);
+  const shouldEliminate = nextCount >= 3;
+  const newStatus = shouldEliminate ? 'suspended' : targetUser.status;
+
+  const [, updated] = await Promise.all([
+    sbFetch(cfg, 'hp_warnings', {
+      method: 'POST',
+      prefer: 'return=minimal',
+      body: JSON.stringify({
+        target_telegram_id: targetUser.telegram_id,
+        issued_by_telegram_id: issuer.telegram_id,
+        department: targetUser.department,
+        team_name: targetUser.team_name,
+        warning_level: nextCount,
+        reason
+      })
+    }),
+    sbFetch(cfg, `hp_users?telegram_id=eq.${targetUser.telegram_id}&select=${USER_SELECT}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        warnings_count: nextCount,
+        status: newStatus
+      })
+    })
+  ]);
+
+  const u = updated && updated[0] ? updated[0] : { ...targetUser, warnings_count: nextCount, status: newStatus };
+
+  const badge =
+    nextCount === 1
+      ? '⚠️ **تحذير غياب أول (1 / 3)**'
+      : nextCount === 2
+      ? '🟠 **تحذير غياب ثاني (2 / 3)** — التحذير القادم يعني الاستبعاد'
+      : '🔴 **تحذير غياب ثالث (3 / 3) — تم الاستبعاد تلقائياً**';
+
+  await tgSendSafe(cfg, {
+    chat_id: targetUser.telegram_id,
+    text:
+      `${badge}\n\n` +
+      `• **التخصص:** ${DEPARTMENTS[u.department] || u.department}\n` +
+      `• **التيم:** ${u.team_name}\n` +
+      `• **السبب:** ${reason}\n` +
+      `• **صادر من:** ${issuer.full_name} (${ROLES_AR[issuer.role] || issuer.role})\n\n` +
+      (shouldEliminate
+        ? '⛔ نظراً لاكتمال 3 تحذيرات غياب، تم إيقاف/استبعاد حسابك مؤقتاً من النشاط التشغيلي. تواصل مع الإدارة في حال وجود عذر رسمي.'
+        : 'يرجى الالتزام بالحضور والمواعيد لتجنب تصاعد التحذيرات.'),
+    parse_mode: 'Markdown',
+    reply_markup: getMainKeyboard(u, targetUser.telegram_id, cfg.ownerId)
+  });
+
+  const reportText =
+    `📋 **سجل تحذير غياب في ${DEPARTMENTS[u.department] || u.department}**\n\n` +
+    `• **العضو:** ${u.full_name} (\`${u.phone}\`)\n` +
+    `• **التيم:** ${u.team_name}\n` +
+    `• **المستوى:** ${nextCount} / 3\n` +
+    `• **السبب:** ${reason}\n` +
+    `• **بواسطة:** ${issuer.full_name}\n` +
+    `• **الحالة الحالية:** ${shouldEliminate ? '⛔ مستبعد / موقوف (suspended)' : 'نشط (active)'}`;
+
+  await notifyDepartmentHeads(cfg, u.department, reportText, issuer.telegram_id);
+
+  if (shouldEliminate) {
+    await notifyAdminsAndOwner(
+      cfg,
+      `🚨 **استبعاد تلقائي بعد 3 تحذيرات غياب:**\n\n` +
+        `• **العضو:** ${u.full_name} (\`${u.phone}\` | \`${u.telegram_id}\`)\n` +
+        `• **التخصص:** ${DEPARTMENTS[u.department] || u.department}\n` +
+        `• **التيم:** ${u.team_name}\n` +
+        `• **آخر سبب:** ${reason}`,
+      {
+        inline_keyboard: [
+          [
+            { text: '✅ إعادة تفعيل وتصفير', callback_data: `mgmt_resetwarn_${u.telegram_id}` },
+            { text: '🗑️ حذف نهائي', callback_data: `mgmt_delete_${u.telegram_id}` }
+          ]
+        ]
+      }
+    );
+  }
+
+  return u;
 }
 
 export default {
@@ -286,7 +578,6 @@ export default {
 
         await tgCall(cfg, 'answerCallbackQuery', { callback_query_id: cb.id });
 
-        // اختيار الفرقة الدراسية
         if (data.startsWith('reg_year_')) {
           const state = await getState(cfg, tgId);
           if (!state || state.step !== 'ACADEMIC_YEAR') return new Response('OK');
@@ -308,7 +599,6 @@ export default {
           return new Response('OK');
         }
 
-        // اختيار التخصص عند التسجيل
         if (data.startsWith('reg_dept_')) {
           const state = await getState(cfg, tgId);
           if (!state || state.step !== 'DEPARTMENT') return new Response('OK');
@@ -319,7 +609,7 @@ export default {
 
           const deptHeadId = await findDeptHeadId(cfg, department);
 
-          const inserted = await sbFetch(cfg, 'hp_users', {
+          const inserted = await sbFetch(cfg, `hp_users?select=${USER_SELECT}`, {
             method: 'POST',
             prefer: 'resolution=merge-duplicates,return=representation',
             body: JSON.stringify({
@@ -331,7 +621,8 @@ export default {
               department,
               head_id: deptHeadId,
               role: 'member',
-              status: 'pending'
+              status: 'pending',
+              warnings_count: 0
             })
           });
 
@@ -343,53 +634,45 @@ export default {
             text:
               `✅ **تم تسجيل بياناتك بنجاح كـ Member!**\n\n` +
               `• **الاسم:** ${full_name}\n` +
-              `• **التليفون:** ${phone}\n` +
+              `• **التليفون:** \`${phone}\`\n` +
               `• **الفرقة:** ${academic_year}\n` +
               `• **التخصص:** ${DEPARTMENTS[department]}\n\n` +
               `⏳ حسابك الآن في انتظار التفعيل من الأونر أو الأدمن، وسيصلك إشعار فور التفعيل.`,
             parse_mode: 'Markdown'
           });
 
-          await tgCall(cfg, 'sendMessage', {
+          await tgSendSafe(cfg, {
             chat_id: chatId,
             text: 'القائمة السفلية جاهزة دائماً لطلب الـ ID أو تحديث الحالة 👇',
             reply_markup: getMainKeyboard(newUser, tgId, cfg.ownerId)
           });
 
-          const admins = await sbFetch(cfg, 'hp_users?role=in.(admin,owner)&status=eq.active&select=telegram_id');
-          const notifyIds = new Set([cfg.ownerId, ...(admins || []).map(a => a.telegram_id)].filter(Boolean));
-
-          for (const adminId of notifyIds) {
-            await tgCall(cfg, 'sendMessage', {
-              chat_id: adminId,
-              text:
-                `🆕 **طلب تسجيل عضو جديد (Member):**\n\n` +
-                `• **الاسم:** ${full_name}\n` +
-                `• **التليفون:** ${phone}\n` +
-                `• **الفرقة:** ${academic_year}\n` +
-                `• **التخصص:** ${DEPARTMENTS[department]}\n` +
-                `• **الـ ID:** \`${tgId}\``,
-              parse_mode: 'Markdown',
-              reply_markup: {
-                inline_keyboard: [
-                  [{ text: '✅ تفعيل كـ Member', callback_data: `approve_${tgId}_member` }],
-                  [
-                    { text: '⭐ Leader', callback_data: `promote_${tgId}_leader` },
-                    { text: '🛡️ Supervisor', callback_data: `promote_${tgId}_supervisor` }
-                  ],
-                  [
-                    { text: '👑 Head', callback_data: `promote_${tgId}_head` },
-                    { text: '⚙️ Admin', callback_data: `promote_${tgId}_admin` }
-                  ],
-                  [{ text: '❌ رفض', callback_data: `reject_${tgId}` }]
-                ]
-              }
-            });
-          }
+          await notifyAdminsAndOwner(
+            cfg,
+            `🆕 **طلب تسجيل عضو جديد (Member):**\n\n` +
+              `• **الاسم:** ${full_name}\n` +
+              `• **التليفون:** \`${phone}\`\n` +
+              `• **الفرقة:** ${academic_year}\n` +
+              `• **التخصص:** ${DEPARTMENTS[department]}\n` +
+              `• **الـ ID:** \`${tgId}\``,
+            {
+              inline_keyboard: [
+                [{ text: '✅ تفعيل كـ Member', callback_data: `approve_${tgId}_member` }],
+                [
+                  { text: '⭐ Leader', callback_data: `promote_${tgId}_leader` },
+                  { text: '🛡️ Supervisor', callback_data: `promote_${tgId}_supervisor` }
+                ],
+                [
+                  { text: '👑 Head', callback_data: `promote_${tgId}_head` },
+                  { text: '⚙️ Admin', callback_data: `promote_${tgId}_admin` }
+                ],
+                [{ text: '❌ رفض', callback_data: `reject_${tgId}` }]
+              ]
+            }
+          );
           return new Response('OK');
         }
 
-        // تفعيل كـ Member
         if (data.startsWith('approve_') && data.endsWith('_member')) {
           const admin = await getUser(cfg, tgId);
           if (!isAdminOrOwner(admin, tgId, cfg.ownerId)) return new Response('OK');
@@ -398,7 +681,7 @@ export default {
           const currentTarget = await getUser(cfg, targetId);
           const deptHeadId = currentTarget ? await findDeptHeadId(cfg, currentTarget.department) : null;
 
-          const updated = await sbFetch(cfg, `hp_users?telegram_id=eq.${targetId}`, {
+          const updated = await sbFetch(cfg, `hp_users?telegram_id=eq.${targetId}&select=${USER_SELECT}`, {
             method: 'PATCH',
             body: JSON.stringify({
               role: 'member',
@@ -412,11 +695,11 @@ export default {
             await tgCall(cfg, 'editMessageText', {
               chat_id: chatId,
               message_id: messageId,
-              text: `✅ تم تفعيل **${u.full_name}** كـ **Member** في **${DEPARTMENTS[u.department]}**.`,
+              text: `✅ تم تفعيل **${u.full_name}** (\`${u.phone}\`) كـ **Member** في **${DEPARTMENTS[u.department]}**.`,
               parse_mode: 'Markdown'
             });
 
-            await tgCall(cfg, 'sendMessage', {
+            await tgSendSafe(cfg, {
               chat_id: targetId,
               text:
                 `🎉 **تم تفعيل حسابك في Hult Prize BATU!**\n` +
@@ -426,22 +709,29 @@ export default {
               parse_mode: 'Markdown',
               reply_markup: getMainKeyboard(u, targetId, cfg.ownerId)
             });
+
+            await notifyDepartmentHeads(
+              cfg,
+              u.department,
+              `🆕 **عضو جديد مفعّل في تخصصك (${DEPARTMENTS[u.department]}):**\n• **الاسم:** ${u.full_name}\n• **التليفون:** \`${u.phone}\``,
+              targetId
+            );
           }
           return new Response('OK');
         }
 
-        // ترقية إلى Leader / Supervisor / Head / Admin
         if (data.startsWith('promote_')) {
-          const admin = await getUser(cfg, tgId);
-          if (!isAdminOrOwner(admin, tgId, cfg.ownerId)) return new Response('OK');
+          const [admin, targetUser] = await Promise.all([
+            getUser(cfg, tgId),
+            getUser(cfg, Number(data.split('_')[1]))
+          ]);
+          if (!isAdminOrOwner(admin, tgId, cfg.ownerId) || !targetUser) return new Response('OK');
 
-          const [, targetIdStr, newRole] = data.split('_');
-          const targetId = Number(targetIdStr);
-          const targetUser = await getUser(cfg, targetId);
-          if (!targetUser) return new Response('OK');
+          const targetId = targetUser.telegram_id;
+          const newRole = data.split('_')[2];
 
           if (newRole === 'head') {
-            const updated = await sbFetch(cfg, `hp_users?telegram_id=eq.${targetId}`, {
+            const updated = await sbFetch(cfg, `hp_users?telegram_id=eq.${targetId}&select=${USER_SELECT}`, {
               method: 'PATCH',
               body: JSON.stringify({
                 role: 'head',
@@ -458,11 +748,11 @@ export default {
               await tgCall(cfg, 'editMessageText', {
                 chat_id: chatId,
                 message_id: messageId,
-                text: `👑 تم تنصيب **${u.full_name}** كـ **هيد التخصص (${DEPARTMENTS[u.department]})**.`,
+                text: `👑 تم تنصيب **${u.full_name}** (\`${u.phone}\`) كـ **هيد التخصص (${DEPARTMENTS[u.department]})**.`,
                 parse_mode: 'Markdown'
               });
 
-              await tgCall(cfg, 'sendMessage', {
+              await tgSendSafe(cfg, {
                 chat_id: targetId,
                 text:
                   `🎉 **مبروك يا ${u.full_name}!**\n\n` +
@@ -471,12 +761,25 @@ export default {
                 parse_mode: 'Markdown',
                 reply_markup: getMainKeyboard(u, targetId, cfg.ownerId)
               });
+
+              const deptMembers = await sbFetch(
+                cfg,
+                `hp_users?department=eq.${encodeURIComponent(u.department)}&status=eq.active&telegram_id=neq.${targetId}&select=telegram_id`
+              );
+              await sendInBatches(
+                cfg,
+                (deptMembers || []).map(dm => dm.telegram_id),
+                () => ({
+                  text: `👑 تم تعيين **${u.full_name}** كـ **هيد تخصص ${DEPARTMENTS[u.department]}**.`,
+                  parse_mode: 'Markdown'
+                })
+              );
             }
             return new Response('OK');
           }
 
           if (newRole === 'admin') {
-            const updated = await sbFetch(cfg, `hp_users?telegram_id=eq.${targetId}`, {
+            const updated = await sbFetch(cfg, `hp_users?telegram_id=eq.${targetId}&select=${USER_SELECT}`, {
               method: 'PATCH',
               body: JSON.stringify({ role: 'admin', team_name: 'High Board', status: 'active' })
             });
@@ -486,11 +789,11 @@ export default {
               await tgCall(cfg, 'editMessageText', {
                 chat_id: chatId,
                 message_id: messageId,
-                text: `⚙️ تم تفعيل/ترقية **${u.full_name}** إلى **أدمن عام (Admin)**.`,
+                text: `⚙️ تم تفعيل/ترقية **${u.full_name}** (\`${u.phone}\`) إلى **أدمن عام (Admin)**.`,
                 parse_mode: 'Markdown'
               });
 
-              await tgCall(cfg, 'sendMessage', {
+              await tgSendSafe(cfg, {
                 chat_id: targetId,
                 text:
                   `🎉 **مبروك يا ${u.full_name}!**\n\n` +
@@ -504,7 +807,7 @@ export default {
           }
 
           await setState(cfg, tgId, 'PROMOTE_TEAM_NAME', { targetId, newRole });
-          await tgCall(cfg, 'sendMessage', {
+          await tgSendSafe(cfg, {
             chat_id: chatId,
             text: `اكتب الآن **اسم التيم** الذي سيتولاه **${targetUser.full_name}** كـ **${ROLES_AR[newRole]}**:`,
             parse_mode: 'Markdown'
@@ -512,13 +815,12 @@ export default {
           return new Response('OK');
         }
 
-        // رفض وحذف الطلب
         if (data.startsWith('reject_')) {
           const admin = await getUser(cfg, tgId);
           if (!isAdminOrOwner(admin, tgId, cfg.ownerId)) return new Response('OK');
 
           const targetId = Number(data.replace('reject_', ''));
-          await sbFetch(cfg, `hp_users?telegram_id=eq.${targetId}`, { method: 'DELETE' });
+          await sbFetch(cfg, `hp_users?telegram_id=eq.${targetId}`, { method: 'DELETE', prefer: 'return=minimal' });
           await tgCall(cfg, 'editMessageText', {
             chat_id: chatId,
             message_id: messageId,
@@ -529,27 +831,308 @@ export default {
         }
 
         // ====================================================
-        // مسار الربط بالبحث والأسماء (Search & Link Wizard)
+        // مسار تحذيرات الغياب وسجل التحذيرات
         // ====================================================
+        if (data.startsWith('warn_pick_')) {
+          const [issuer, targetUser] = await Promise.all([
+            getUser(cfg, tgId),
+            getUser(cfg, Number(data.replace('warn_pick_', '')))
+          ]);
+          if (!canIssueWarnings(issuer, tgId, cfg.ownerId) || !targetUser) return new Response('OK');
 
-        // بدء الربط من إشعار الليدر مباشرة: sl_start_<dept>_<leaderId>
-        if (data.startsWith('sl_start_')) {
+          await setState(cfg, tgId, 'WARN_REASON', { targetId: targetUser.telegram_id });
+          await tgCall(cfg, 'editMessageText', {
+            chat_id: chatId,
+            message_id: messageId,
+            text:
+              `⚠️ تسجيل تحذير غياب لـ **${targetUser.full_name}** (التحذيرات الحالية: ${targetUser.warnings_count || 0} / 3)\n\n` +
+              `اكتب الآن **سبب الغياب أو الملاحظة** (مثال: غياب عن الاجتماع الأسبوعي بدون عذر):`,
+            parse_mode: 'Markdown'
+          });
+          return new Response('OK');
+        }
+
+        if (data.startsWith('whist_pick_')) {
+          const [viewer, targetUser] = await Promise.all([
+            getUser(cfg, tgId),
+            getUser(cfg, Number(data.replace('whist_pick_', '')))
+          ]);
+          if (!canIssueWarnings(viewer, tgId, cfg.ownerId) || !targetUser) return new Response('OK');
+
+          if (!isAdminOrOwner(viewer, tgId, cfg.ownerId) && viewer.department !== targetUser.department) {
+            await tgSendSafe(cfg, {
+              chat_id: chatId,
+              text: '⛔ غير مسموح لك بعرض سجل عضو خارج تخصصك.'
+            });
+            return new Response('OK');
+          }
+
+          if (viewer.role === 'leader' && viewer.team_name !== targetUser.team_name) {
+            await tgSendSafe(cfg, {
+              chat_id: chatId,
+              text: '⛔ غير مسموح لك بعرض سجل عضو خارج تيمك.'
+            });
+            return new Response('OK');
+          }
+
+          const warnings = await getWarningHistory(cfg, targetUser.telegram_id);
+          await sendLongMessage(cfg, chatId, formatWarningHistory(targetUser, warnings));
+          return new Response('OK');
+        }
+
+        // ====================================================
+        // مسار إدارة الأعضاء والتيمات
+        // ====================================================
+        if (data.startsWith('mgmt_pick_')) {
+          const [admin, targetUser] = await Promise.all([
+            getUser(cfg, tgId),
+            getUser(cfg, Number(data.replace('mgmt_pick_', '')))
+          ]);
+          if (!isAdminOrOwner(admin, tgId, cfg.ownerId) || !targetUser) return new Response('OK');
+
+          await showMemberManagementCard(cfg, chatId, targetUser);
+          return new Response('OK');
+        }
+
+        if (data.startsWith('mgmt_move_')) {
+          const admin = await getUser(cfg, tgId);
+          if (!isAdminOrOwner(admin, tgId, cfg.ownerId)) return new Response('OK');
+
+          const targetId = Number(data.replace('mgmt_move_', ''));
+          await setState(cfg, tgId, 'MGMT_MOVE_DEPT', { targetId });
+
+          const inline_keyboard = Object.entries(DEPARTMENTS).map(([key, label]) => [
+            { text: label, callback_data: `mgmt_movedept_${targetId}_${key}` }
+          ]);
+
+          await tgSendSafe(cfg, {
+            chat_id: chatId,
+            text: '🚚 اختر **التخصص الجديد** لنقل العضو إليه:',
+            parse_mode: 'Markdown',
+            reply_markup: { inline_keyboard }
+          });
+          return new Response('OK');
+        }
+
+        if (data.startsWith('mgmt_movedept_')) {
           const admin = await getUser(cfg, tgId);
           if (!isAdminOrOwner(admin, tgId, cfg.ownerId)) return new Response('OK');
 
           const parts = data.split('_');
+          const targetId = Number(parts[2]);
+          const newDept = parts[3];
+
+          await setState(cfg, tgId, 'MGMT_MOVE_TEAM', { targetId, newDept });
+          await tgCall(cfg, 'editMessageText', {
+            chat_id: chatId,
+            message_id: messageId,
+            text: `🏢 التخصص الجديد: **${DEPARTMENTS[newDept]}**\n\nاكتب الآن **اسم التيم الجديد**:`,
+            parse_mode: 'Markdown'
+          });
+          return new Response('OK');
+        }
+
+        if (data.startsWith('mgmt_role_')) {
+          const admin = await getUser(cfg, tgId);
+          if (!isAdminOrOwner(admin, tgId, cfg.ownerId)) return new Response('OK');
+
+          const targetId = Number(data.replace('mgmt_role_', ''));
+          await tgSendSafe(cfg, {
+            chat_id: chatId,
+            text: '🎖️ اختر **الرتبة الجديدة** للعضو:',
+            parse_mode: 'Markdown',
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: '✅ Member', callback_data: `approve_${targetId}_member` }],
+                [
+                  { text: '⭐ Leader', callback_data: `promote_${targetId}_leader` },
+                  { text: '🛡️ Supervisor', callback_data: `promote_${targetId}_supervisor` }
+                ],
+                [
+                  { text: '👑 Head', callback_data: `promote_${targetId}_head` },
+                  { text: '⚙️ Admin', callback_data: `promote_${targetId}_admin` }
+                ]
+              ]
+            }
+          });
+          return new Response('OK');
+        }
+
+        if (data.startsWith('mgmt_resetwarn_')) {
+          const admin = await getUser(cfg, tgId);
+          if (!isAdminOrOwner(admin, tgId, cfg.ownerId)) return new Response('OK');
+
+          const targetId = Number(data.replace('mgmt_resetwarn_', ''));
+          const updated = await sbFetch(cfg, `hp_users?telegram_id=eq.${targetId}&select=${USER_SELECT}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ warnings_count: 0, status: 'active' })
+          });
+
+          if (updated && updated[0]) {
+            const u = updated[0];
+            await tgCall(cfg, 'editMessageText', {
+              chat_id: chatId,
+              message_id: messageId,
+              text: `🔄 تم تصفير تحذيرات الغياب وإعادة تفعيل **${u.full_name}**.`,
+              parse_mode: 'Markdown'
+            });
+            await tgSendSafe(cfg, {
+              chat_id: targetId,
+              text: '🔄 تم تصفير تحذيرات الغياب وإعادة تفعيل حسابك في Hult Prize BATU.',
+              reply_markup: getMainKeyboard(u, targetId, cfg.ownerId)
+            });
+          }
+          return new Response('OK');
+        }
+
+        if (data.startsWith('mgmt_suspend_')) {
+          const admin = await getUser(cfg, tgId);
+          if (!isAdminOrOwner(admin, tgId, cfg.ownerId)) return new Response('OK');
+
+          const targetId = Number(data.replace('mgmt_suspend_', ''));
+          const updated = await sbFetch(cfg, `hp_users?telegram_id=eq.${targetId}&select=${USER_SELECT}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ status: 'suspended' })
+          });
+
+          if (updated && updated[0]) {
+            const u = updated[0];
+            await tgCall(cfg, 'editMessageText', {
+              chat_id: chatId,
+              message_id: messageId,
+              text: `⛔ تم استبعاد / إيقاف حساب **${u.full_name}** مؤقتاً.`,
+              parse_mode: 'Markdown'
+            });
+            await tgSendSafe(cfg, {
+              chat_id: targetId,
+              text: '⛔ تم إيقاف/استبعاد حسابك في Hult Prize BATU. يرجى التواصل مع الإدارة.',
+              reply_markup: getMainKeyboard(u, targetId, cfg.ownerId)
+            });
+          }
+          return new Response('OK');
+        }
+
+        if (data.startsWith('mgmt_active_')) {
+          const admin = await getUser(cfg, tgId);
+          if (!isAdminOrOwner(admin, tgId, cfg.ownerId)) return new Response('OK');
+
+          const targetId = Number(data.replace('mgmt_active_', ''));
+          const updated = await sbFetch(cfg, `hp_users?telegram_id=eq.${targetId}&select=${USER_SELECT}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ status: 'active' })
+          });
+
+          if (updated && updated[0]) {
+            const u = updated[0];
+            await tgCall(cfg, 'editMessageText', {
+              chat_id: chatId,
+              message_id: messageId,
+              text: `✅ تم إعادة تفعيل حساب **${u.full_name}**.`,
+              parse_mode: 'Markdown'
+            });
+            await tgSendSafe(cfg, {
+              chat_id: targetId,
+              text: '✅ تم إعادة تفعيل حسابك في Hult Prize BATU، أهلاً بعودتك!',
+              reply_markup: getMainKeyboard(u, targetId, cfg.ownerId)
+            });
+          }
+          return new Response('OK');
+        }
+
+        if (data.startsWith('mgmt_delete_')) {
+          const admin = await getUser(cfg, tgId);
+          if (!isAdminOrOwner(admin, tgId, cfg.ownerId)) return new Response('OK');
+
+          const targetId = Number(data.replace('mgmt_delete_', ''));
+          await sbFetch(cfg, `hp_users?telegram_id=eq.${targetId}`, { method: 'DELETE', prefer: 'return=minimal' });
+          await tgCall(cfg, 'editMessageText', {
+            chat_id: chatId,
+            message_id: messageId,
+            text: `🗑️ تم حذف العضو صاحب الـ ID \`${targetId}\` نهائياً من النظام.`,
+            parse_mode: 'Markdown'
+          });
+          return new Response('OK');
+        }
+
+        // ====================================================
+        // مسار بث الإعلانات الموجّهة (Broadcast بالدفعات)
+        // ====================================================
+        if (data.startsWith('bcast_target_')) {
+          const admin = await getUser(cfg, tgId);
+          if (!isAdminOrOwner(admin, tgId, cfg.ownerId)) return new Response('OK');
+
+          const target = data.replace('bcast_target_', '');
+          await setState(cfg, tgId, 'BCAST_MSG', { target });
+          await tgCall(cfg, 'editMessageText', {
+            chat_id: chatId,
+            message_id: messageId,
+            text: `📢 الهدف المحدد: **${target}**\n\nاكتب الآن **نص الإعلان** الذي تريد إرساله:`,
+            parse_mode: 'Markdown'
+          });
+          return new Response('OK');
+        }
+
+        if (data === 'bcast_confirm') {
+          const [admin, state] = await Promise.all([getUser(cfg, tgId), getState(cfg, tgId)]);
+          if (!isAdminOrOwner(admin, tgId, cfg.ownerId)) return new Response('OK');
+          if (!state || state.step !== 'BCAST_CONFIRM') return new Response('OK');
+
+          const { target, messageText } = state.data;
+          await clearState(cfg, tgId);
+
+          let query = 'hp_users?status=eq.active&select=telegram_id';
+          if (DEPARTMENTS[target]) {
+            query += `&department=eq.${encodeURIComponent(target)}`;
+          } else if (ROLES_AR[target]) {
+            query += `&role=eq.${encodeURIComponent(target)}`;
+          }
+
+          const recipients = (await sbFetch(cfg, query)) || [];
+          const sentCount = await sendInBatches(
+            cfg,
+            recipients.map(r => r.telegram_id),
+            () => ({
+              text: `📣 **إعلان رسمي — Hult Prize BATU**\n\n${messageText}`,
+              parse_mode: 'Markdown'
+            })
+          );
+
+          await tgCall(cfg, 'editMessageText', {
+            chat_id: chatId,
+            message_id: messageId,
+            text: `✅ تم بث الإعلان بنجاح إلى **${sentCount}** من أصل **${recipients.length}** عضو.`,
+            parse_mode: 'Markdown'
+          });
+          return new Response('OK');
+        }
+
+        if (data === 'bcast_cancel') {
+          await clearState(cfg, tgId);
+          await tgCall(cfg, 'editMessageText', {
+            chat_id: chatId,
+            message_id: messageId,
+            text: '❌ تم إلغاء بث الإعلان.'
+          });
+          return new Response('OK');
+        }
+
+        // ====================================================
+        // مسار الربط بالبحث والأسماء
+        // ====================================================
+        if (data.startsWith('sl_start_')) {
+          const parts = data.split('_');
           const dept = parts[2];
           const leaderId = Number(parts[3]);
-          const leaderObj = await getUser(cfg, leaderId);
+          const [actor, leaderObj] = await Promise.all([getUser(cfg, tgId), getUser(cfg, leaderId)]);
+          if (!canLinkTeams(actor, tgId, cfg.ownerId)) return new Response('OK');
 
           await setState(cfg, tgId, 'SL_TEAM_NAME', {
             department: dept,
             leaderId,
-            leaderName: leaderObj ? leaderObj.full_name : String(leaderId),
-            teamName: leaderObj && leaderObj.team_name !== 'General' ? leaderObj.team_name : ''
+            leaderName: leaderObj ? leaderObj.full_name : String(leaderId)
           });
 
-          await tgCall(cfg, 'sendMessage', {
+          await tgSendSafe(cfg, {
             chat_id: chatId,
             text:
               `🔗 **بدء الربط بالبحث لتيم الليدر: ${leaderObj ? leaderObj.full_name : leaderId}**\n` +
@@ -560,10 +1143,9 @@ export default {
           return new Response('OK');
         }
 
-        // اختيار التخصص من زرار "🔍 ربط بالاسم والبحث"
         if (data.startsWith('sl_dept_')) {
-          const admin = await getUser(cfg, tgId);
-          if (!isAdminOrOwner(admin, tgId, cfg.ownerId)) return new Response('OK');
+          const actor = await getUser(cfg, tgId);
+          if (!isAdminOrOwner(actor, tgId, cfg.ownerId)) return new Response('OK');
 
           const dept = data.replace('sl_dept_', '');
           await setState(cfg, tgId, 'SL_TEAM_NAME', { department: dept });
@@ -576,20 +1158,16 @@ export default {
           return new Response('OK');
         }
 
-        // اختيار الهيد من نتائج البحث
         if (data.startsWith('sl_pick_head_')) {
           const state = await getState(cfg, tgId);
           if (!state) return new Response('OK');
 
           const val = data.replace('sl_pick_head_', '');
           const headId = val === 'skip' ? null : Number(val);
-          const headObj = headId ? await getUser(cfg, headId) : null;
-
-          await setState(cfg, tgId, 'SL_SEARCH_SUP', {
-            ...state.data,
-            headId,
-            headName: headObj ? headObj.full_name : 'بدون تحديد'
-          });
+          const [headObj, actor] = await Promise.all([
+            headId ? getUser(cfg, headId) : Promise.resolve(null),
+            getUser(cfg, tgId)
+          ]);
 
           await tgCall(cfg, 'editMessageText', {
             chat_id: chatId,
@@ -598,7 +1176,31 @@ export default {
             parse_mode: 'Markdown'
           });
 
-          await tgCall(cfg, 'sendMessage', {
+          if (actor && actor.role === 'supervisor' && !isAdminOrOwner(actor, tgId, cfg.ownerId)) {
+            await setState(cfg, tgId, 'SL_SEARCH_LEADER', {
+              ...state.data,
+              headId,
+              headName: headObj ? headObj.full_name : 'بدون تحديد',
+              supervisorId: tgId,
+              supervisorName: actor.full_name
+            });
+            await tgSendSafe(cfg, {
+              chat_id: chatId,
+              text:
+                `🛡️ المشرف: **${actor.full_name}** (أنت)\n\n` +
+                `⭐ اكتب الآن **اسم الليدر (Team Leader)** للبحث عنه واختياره:`,
+              parse_mode: 'Markdown'
+            });
+            return new Response('OK');
+          }
+
+          await setState(cfg, tgId, 'SL_SEARCH_SUP', {
+            ...state.data,
+            headId,
+            headName: headObj ? headObj.full_name : 'بدون تحديد'
+          });
+
+          await tgSendSafe(cfg, {
             chat_id: chatId,
             text: '🛡️ اكتب الآن **اسم المشرف (Supervisor)** للبحث عنه، أو اضغط تخطي:',
             parse_mode: 'Markdown',
@@ -609,7 +1211,6 @@ export default {
           return new Response('OK');
         }
 
-        // اختيار المشرف من نتائج البحث
         if (data.startsWith('sl_pick_sup_')) {
           const state = await getState(cfg, tgId);
           if (!state) return new Response('OK');
@@ -631,14 +1232,14 @@ export default {
             parse_mode: 'Markdown'
           });
 
-          // لو الليدر معروف مسبقاً (من إشعار الليدر) نروح للأعضاء مباشرة
           if (nextData.leaderId) {
             await setState(cfg, tgId, 'SL_SEARCH_MEMBERS', { ...nextData, memberIds: [], memberNames: [] });
-            await tgCall(cfg, 'sendMessage', {
+            await tgSendSafe(cfg, {
               chat_id: chatId,
               text:
                 `⭐ الليدر: **${nextData.leaderName}**\n\n` +
-                `👥 اكتب الآن **أسماء الأعضاء (Members)** للبحث وربطهم بالتيم (كل اسم في سطر أو مفصولين بفاصلة، أو اكتب \`تم\` للإنهاء والحفظ):`,
+                `👥 اكتب الآن **أسماء الأعضاء (Members)** للبحث وربطهم بالتيم (كل اسم في سطر أو مفصولين بفاصلة):\n` +
+                `وبعد ما تخلص اضغط **إنهاء وحفظ الربط** 👇`,
               parse_mode: 'Markdown',
               reply_markup: {
                 inline_keyboard: [[{ text: '✅ إنهاء وحفظ الربط الآن', callback_data: 'sl_finish_now' }]]
@@ -646,7 +1247,7 @@ export default {
             });
           } else {
             await setState(cfg, tgId, 'SL_SEARCH_LEADER', nextData);
-            await tgCall(cfg, 'sendMessage', {
+            await tgSendSafe(cfg, {
               chat_id: chatId,
               text: '⭐ اكتب الآن **اسم الليدر (Team Leader)** للبحث عنه واختياره:',
               parse_mode: 'Markdown'
@@ -655,7 +1256,6 @@ export default {
           return new Response('OK');
         }
 
-        // اختيار الليدر من نتائج البحث
         if (data.startsWith('sl_pick_leader_')) {
           const state = await getState(cfg, tgId);
           if (!state) return new Response('OK');
@@ -678,7 +1278,7 @@ export default {
             parse_mode: 'Markdown'
           });
 
-          await tgCall(cfg, 'sendMessage', {
+          await tgSendSafe(cfg, {
             chat_id: chatId,
             text:
               `👥 اكتب الآن **أسماء الأعضاء (Members)** للبحث عنهم وإضافتهم للتيم (كل اسم في سطر أو مفصولين بفاصلة):\n` +
@@ -691,7 +1291,6 @@ export default {
           return new Response('OK');
         }
 
-        // اختيار عضو من نتائج البحث المتعددة
         if (data.startsWith('sl_pick_mem_')) {
           const state = await getState(cfg, tgId);
           if (!state || state.step !== 'SL_SEARCH_MEMBERS') return new Response('OK');
@@ -700,7 +1299,7 @@ export default {
           const memObj = await getUser(cfg, memId);
           const memberIds = Array.from(new Set([...(state.data.memberIds || []), memId]));
           const memberNames = Array.from(
-            new Set([...(state.data.memberNames || []), memObj ? memObj.full_name : String(memId)])
+            new Set([...(state.data.memberNames || []), memObj ? `${memObj.full_name} (${memObj.phone})` : String(memId)])
           );
 
           await setState(cfg, tgId, 'SL_SEARCH_MEMBERS', {
@@ -712,7 +1311,7 @@ export default {
           await tgCall(cfg, 'editMessageText', {
             chat_id: chatId,
             message_id: messageId,
-            text: `➕ تمت إضافة العضو: **${memObj ? memObj.full_name : memId}** (إجمالي المحددين: ${memberIds.length})`,
+            text: `➕ تمت إضافة العضو: **${memObj ? `${memObj.full_name} (${memObj.phone})` : memId}** (إجمالي المحددين: ${memberIds.length})`,
             parse_mode: 'Markdown',
             reply_markup: {
               inline_keyboard: [[{ text: '✅ إنهاء وحفظ الربط الآن', callback_data: 'sl_finish_now' }]]
@@ -721,9 +1320,8 @@ export default {
           return new Response('OK');
         }
 
-        // تنفيذ الحفظ النهائي للربط وإرسال الإشعارات للجميع
         if (data === 'sl_finish_now') {
-          const state = await getState(cfg, tgId);
+          const [state, actor] = await Promise.all([getState(cfg, tgId), getUser(cfg, tgId)]);
           if (!state) return new Response('OK');
 
           const {
@@ -741,7 +1339,6 @@ export default {
 
           await clearState(cfg, tgId);
 
-          // 1. ربط التيم والهيد والمشرف والليدر
           await syncTeamHierarchy(cfg, {
             department,
             teamName,
@@ -754,25 +1351,29 @@ export default {
             await linkDepartmentToHead(cfg, department, headId);
           }
 
-          // 2. تحديث وربط كل الأعضاء المحددين وتفعيلهم
-          for (const mId of memberIds) {
-            const updatedMem = await sbFetch(cfg, `hp_users?telegram_id=eq.${mId}`, {
-              method: 'PATCH',
-              body: JSON.stringify({
-                department,
-                team_name: teamName,
-                role: 'member',
-                status: 'active',
-                leader_id: leaderId || null,
-                supervisor_id: supervisorId || null,
-                head_id: headId || null
-              })
-            });
+          if (memberIds.length > 0) {
+            const idsList = memberIds.join(',');
+            const updatedMems = await sbFetch(
+              cfg,
+              `hp_users?telegram_id=in.(${idsList})&select=${USER_SELECT}`,
+              {
+                method: 'PATCH',
+                body: JSON.stringify({
+                  department,
+                  team_name: teamName,
+                  role: 'member',
+                  status: 'active',
+                  leader_id: leaderId || null,
+                  supervisor_id: supervisorId || null,
+                  head_id: headId || null
+                })
+              }
+            );
 
-            if (updatedMem && updatedMem[0]) {
-              const mu = updatedMem[0];
-              await tgCall(cfg, 'sendMessage', {
-                chat_id: mId,
+            const memMap = new Map((updatedMems || []).map(u => [u.telegram_id, u]));
+            await sendInBatches(cfg, memberIds, mId => {
+              const mu = memMap.get(mId);
+              return {
                 text:
                   `🔗 **تم ربطك وتفعيلك في تيمك على Hult Prize BATU!**\n\n` +
                   `• **التخصص:** ${DEPARTMENTS[department]}\n` +
@@ -782,15 +1383,14 @@ export default {
                   `• **هيد التخصص:** ${headName || 'غير محدد'}`,
                 parse_mode: 'Markdown',
                 reply_markup: getMainKeyboard(mu, mId, cfg.ownerId)
-              });
-            }
+              };
+            });
           }
 
-          // إشعار الليدر بتأكيد ربط تيمه
           if (leaderId) {
             const lUser = await getUser(cfg, leaderId);
             if (lUser) {
-              await tgCall(cfg, 'sendMessage', {
+              await tgSendSafe(cfg, {
                 chat_id: leaderId,
                 text:
                   `✅ **تم ربط تشكيل تيمك بنجاح!**\n\n` +
@@ -803,6 +1403,28 @@ export default {
                 reply_markup: getMainKeyboard(lUser, leaderId, cfg.ownerId)
               });
             }
+          }
+
+          await notifyDepartmentHeads(
+            cfg,
+            department,
+            `🔗 **تحديث هيكلة التيمات في تخصصك (${DEPARTMENTS[department]}):**\n` +
+              `• **التيم:** ${teamName}\n` +
+              `• **الليدر:** ${leaderName || 'غير محدد'}\n` +
+              `• **المشرف:** ${supervisorName || 'غير محدد'}\n` +
+              `• **الأعضاء المربوطون:** ${memberIds.length}`
+          );
+
+          if (actor && actor.role === 'supervisor' && !isAdminOrOwner(actor, tgId, cfg.ownerId)) {
+            await notifyAdminsAndOwner(
+              cfg,
+              `🛡️ **ربط تيم نفّذه المشرف: ${actor.full_name} (\`${actor.phone}\`)**\n\n` +
+                `• **التخصص:** ${DEPARTMENTS[department]}\n` +
+                `• **التيم:** ${teamName}\n` +
+                `• **الهيد:** ${headName || 'غير محدد'}\n` +
+                `• **الليدر:** ${leaderName || 'غير محدد'}\n` +
+                `• **الأعضاء (${memberNames.length}):** ${memberNames.length ? memberNames.join('، ') : 'لا يوجد'}`
+            );
           }
 
           await tgCall(cfg, 'editMessageText', {
@@ -837,7 +1459,7 @@ export default {
           let user = await getUser(cfg, tgId);
 
           if (!user && cfg.ownerId && tgId === cfg.ownerId) {
-            const inserted = await sbFetch(cfg, 'hp_users', {
+            const inserted = await sbFetch(cfg, `hp_users?select=${USER_SELECT}`, {
               method: 'POST',
               body: JSON.stringify({
                 telegram_id: tgId,
@@ -848,7 +1470,8 @@ export default {
                 department: 'Startups',
                 team_name: 'High Board',
                 role: 'owner',
-                status: 'active'
+                status: 'active',
+                warnings_count: 0
               })
             });
             user = inserted ? inserted[0] : null;
@@ -856,15 +1479,15 @@ export default {
 
           if (user) {
             if (user.status === 'suspended') {
-              await tgCall(cfg, 'sendMessage', {
+              await tgSendSafe(cfg, {
                 chat_id: chatId,
-                text: '⛔ تم إيقاف حسابك مؤقتاً. تواصل مع الإدارة.',
+                text: '⛔ تم إيقاف/استبعاد حسابك في Hult Prize BATU. تواصل مع الإدارة في حال وجود عذر.',
                 reply_markup: getMainKeyboard(user, tgId, cfg.ownerId)
               });
               return new Response('OK');
             }
             if (user.status === 'pending') {
-              await tgCall(cfg, 'sendMessage', {
+              await tgSendSafe(cfg, {
                 chat_id: chatId,
                 text:
                   `أهلاً بك يا **${user.full_name}** 👋\n` +
@@ -876,7 +1499,7 @@ export default {
               return new Response('OK');
             }
 
-            await tgCall(cfg, 'sendMessage', {
+            await tgSendSafe(cfg, {
               chat_id: chatId,
               text:
                 `أهلاً بك في **Hult Prize BATU** 🚀\n` +
@@ -891,7 +1514,7 @@ export default {
           }
 
           await setState(cfg, tgId, 'FULL_NAME', {});
-          await tgCall(cfg, 'sendMessage', {
+          await tgSendSafe(cfg, {
             chat_id: chatId,
             text:
               'أهلاً بك في بوت **Hult Prize BATU** 🚀💜\n' +
@@ -908,9 +1531,11 @@ export default {
             ? 'قيد التسجيل أو غير مسجل بعد'
             : user.status === 'active'
             ? `مفعّل ✅ (${ROLES_AR[user.role]})`
+            : user.status === 'suspended'
+            ? 'موقوف / مستبعد ⛔'
             : 'في انتظار التفعيل ⏳';
 
-          await tgCall(cfg, 'sendMessage', {
+          await tgSendSafe(cfg, {
             chat_id: chatId,
             text:
               `🆔 **الـ ID الخاص بك (اضغط عليه للنسخ):**\n` +
@@ -926,7 +1551,7 @@ export default {
         if (text === '🔄 تحديث حالة الحساب') {
           const user = await getUser(cfg, tgId);
           if (!user) {
-            await tgCall(cfg, 'sendMessage', {
+            await tgSendSafe(cfg, {
               chat_id: chatId,
               text: 'لم يكتمل تسجيلك بعد. أرسل اسمك الثلاثي أو اضغط /start للبدء.',
               reply_markup: getMainKeyboard(null, tgId, cfg.ownerId)
@@ -934,14 +1559,20 @@ export default {
             return new Response('OK');
           }
           if (user.status === 'active') {
-            await tgCall(cfg, 'sendMessage', {
+            await tgSendSafe(cfg, {
               chat_id: chatId,
               text: `✅ تم تفعيل حسابك بنجاح!\nالرتبة: **${ROLES_AR[user.role]}**\nالتخصص: **${DEPARTMENTS[user.department]}**`,
               parse_mode: 'Markdown',
               reply_markup: getMainKeyboard(user, tgId, cfg.ownerId)
             });
+          } else if (user.status === 'suspended') {
+            await tgSendSafe(cfg, {
+              chat_id: chatId,
+              text: '⛔ حسابك موقوف/مستبعد حالياً، تواصل مع الإدارة.',
+              reply_markup: getMainKeyboard(user, tgId, cfg.ownerId)
+            });
           } else {
-            await tgCall(cfg, 'sendMessage', {
+            await tgSendSafe(cfg, {
               chat_id: chatId,
               text: '⏳ حسابك ما زال في انتظار تفعيل الأدمن أو الأونر.',
               reply_markup: getMainKeyboard(user, tgId, cfg.ownerId)
@@ -954,28 +1585,22 @@ export default {
           const user = await getUser(cfg, tgId);
           if (!user || user.status !== 'active') return new Response('OK');
 
-          let headName = 'غير محدد';
-          let supName = 'غير محدد';
-          let leaderName = 'غير محدد';
-          if (user.head_id) {
-            const h = await getUser(cfg, user.head_id);
-            if (h) headName = h.full_name;
-          }
-          if (user.supervisor_id) {
-            const s = await getUser(cfg, user.supervisor_id);
-            if (s) supName = s.full_name;
-          }
-          if (user.leader_id) {
-            const l = await getUser(cfg, user.leader_id);
-            if (l) leaderName = l.full_name;
-          }
+          const [h, s, l] = await Promise.all([
+            user.head_id ? getUser(cfg, user.head_id) : Promise.resolve(null),
+            user.supervisor_id ? getUser(cfg, user.supervisor_id) : Promise.resolve(null),
+            user.leader_id ? getUser(cfg, user.leader_id) : Promise.resolve(null)
+          ]);
 
-          await tgCall(cfg, 'sendMessage', {
+          const headName = h ? `${h.full_name} (\`${h.phone}\`)` : 'غير محدد';
+          const supName = s ? `${s.full_name} (\`${s.phone}\`)` : 'غير محدد';
+          const leaderName = l ? `${l.full_name} (\`${l.phone}\`)` : 'غير محدد';
+
+          await tgSendSafe(cfg, {
             chat_id: chatId,
             text:
               `📋 **بطاقة العضوية - Hult Prize BATU**\n\n` +
               `• **الاسم:** ${user.full_name}\n` +
-              `• **التليفون:** ${user.phone}\n` +
+              `• **التليفون:** \`${user.phone}\`\n` +
               `• **الفرقة:** الفرقة ${user.academic_year}\n` +
               `• **التخصص:** ${DEPARTMENTS[user.department]}\n` +
               `• **التيم:** ${user.team_name}\n` +
@@ -983,6 +1608,7 @@ export default {
               `• **المشرف:** ${supName}\n` +
               `• **هيد التخصص:** ${headName}\n` +
               `• **الرتبة:** ${ROLES_AR[user.role]}\n` +
+              `• **تحذيرات الغياب:** ${user.warnings_count || 0} / 3\n` +
               `• **الـ ID:** \`${user.telegram_id}\``,
             parse_mode: 'Markdown',
             reply_markup: getMainKeyboard(user, tgId, cfg.ownerId)
@@ -990,13 +1616,40 @@ export default {
           return new Response('OK');
         }
 
-        // زرار الليدر لإرسال أسماء تيمه والمشرف والهيد للإدارة
+        if (text === '⚠️ تحذير غياب') {
+          const issuer = await getUser(cfg, tgId);
+          if (!canIssueWarnings(issuer, tgId, cfg.ownerId)) return new Response('OK');
+
+          await setState(cfg, tgId, 'WARN_SEARCH_USER', {});
+          await tgSendSafe(cfg, {
+            chat_id: chatId,
+            text: '⚠️ **تسجيل تحذير غياب**\n\nاكتب **اسم العضو** للبحث عنه واختياره:',
+            parse_mode: 'Markdown',
+            reply_markup: getMainKeyboard(issuer, tgId, cfg.ownerId)
+          });
+          return new Response('OK');
+        }
+
+        if (text === '📜 سجل التحذيرات') {
+          const viewer = await getUser(cfg, tgId);
+          if (!canIssueWarnings(viewer, tgId, cfg.ownerId)) return new Response('OK');
+
+          await setState(cfg, tgId, 'WHIST_SEARCH_USER', {});
+          await tgSendSafe(cfg, {
+            chat_id: chatId,
+            text: '📜 **عرض سجل تحذيرات الغياب**\n\nاكتب **اسم العضو** للبحث عنه:',
+            parse_mode: 'Markdown',
+            reply_markup: getMainKeyboard(viewer, tgId, cfg.ownerId)
+          });
+          return new Response('OK');
+        }
+
         if (text === '📤 إرسال تشكيل تيمي للإدارة') {
           const user = await getUser(cfg, tgId);
           if (!user || user.status !== 'active' || user.role !== 'leader') return new Response('OK');
 
           await setState(cfg, tgId, 'LEADER_SEND_ROSTER', {});
-          await tgCall(cfg, 'sendMessage', {
+          await tgSendSafe(cfg, {
             chat_id: chatId,
             text:
               `📤 **إرسال تشكيل تيمك (${user.team_name} - ${DEPARTMENTS[user.department]}) للإدارة**\n\n` +
@@ -1011,7 +1664,27 @@ export default {
           return new Response('OK');
         }
 
-        // زرار الأدمن/الأونر لبدء الربط بالاسم والبحث
+        if (text === '🔗 ربط تيم في تخصصي') {
+          const sup = await getUser(cfg, tgId);
+          if (!sup || sup.status !== 'active' || sup.role !== 'supervisor') return new Response('OK');
+
+          await setState(cfg, tgId, 'SL_TEAM_NAME', {
+            department: sup.department,
+            supervisorId: tgId,
+            supervisorName: sup.full_name
+          });
+
+          await tgSendSafe(cfg, {
+            chat_id: chatId,
+            text:
+              `🔗 **ربط تيم جديد في تخصصك (${DEPARTMENTS[sup.department]})**\n\n` +
+              `اكتب الآن **اسم التيم** الذي تشرف عليه (مثال: Team 1 أو Alpha):`,
+            parse_mode: 'Markdown',
+            reply_markup: getMainKeyboard(sup, tgId, cfg.ownerId)
+          });
+          return new Response('OK');
+        }
+
         if (text === '🔍 ربط بالاسم والبحث') {
           const admin = await getUser(cfg, tgId);
           if (!isAdminOrOwner(admin, tgId, cfg.ownerId)) return new Response('OK');
@@ -1020,7 +1693,7 @@ export default {
             { text: label, callback_data: `sl_dept_${key}` }
           ]);
 
-          await tgCall(cfg, 'sendMessage', {
+          await tgSendSafe(cfg, {
             chat_id: chatId,
             text: '🔍 **الربط الهيكلي بالاسم والبحث**\n\nاختر **التخصص** أولاً:',
             parse_mode: 'Markdown',
@@ -1029,24 +1702,98 @@ export default {
           return new Response('OK');
         }
 
+        if (text === '🛠️ إدارة عضو / تيم') {
+          const admin = await getUser(cfg, tgId);
+          if (!isAdminOrOwner(admin, tgId, cfg.ownerId)) return new Response('OK');
+
+          await setState(cfg, tgId, 'MGMT_SEARCH_USER', {});
+          await tgSendSafe(cfg, {
+            chat_id: chatId,
+            text: '🛠️ **إدارة عضو أو تيم**\n\nاكتب **اسم العضو** للبحث عنه، أو أرسل **الـ Telegram ID** الخاص به:',
+            parse_mode: 'Markdown',
+            reply_markup: getMainKeyboard(admin, tgId, cfg.ownerId)
+          });
+          return new Response('OK');
+        }
+
+        if (text === '📢 بث إعلان موجّه') {
+          const admin = await getUser(cfg, tgId);
+          if (!isAdminOrOwner(admin, tgId, cfg.ownerId)) return new Response('OK');
+
+          const inline_keyboard = [
+            [{ text: '🌐 كل أعضاء Hult Prize BATU', callback_data: 'bcast_target_ALL' }],
+            ...Object.entries(DEPARTMENTS).map(([key, label]) => [
+              { text: label, callback_data: `bcast_target_${key}` }
+            ]),
+            [
+              { text: '⭐ الليدرز فقط', callback_data: 'bcast_target_leader' },
+              { text: '🛡️ المشرفون فقط', callback_data: 'bcast_target_supervisor' }
+            ],
+            [{ text: '👑 رؤساء التخصصات (Heads)', callback_data: 'bcast_target_head' }]
+          ];
+
+          await tgSendSafe(cfg, {
+            chat_id: chatId,
+            text: '📢 **بث إعلان موجّه**\n\nاختر الفئة المستهدفة للإعلان:',
+            parse_mode: 'Markdown',
+            reply_markup: { inline_keyboard }
+          });
+          return new Response('OK');
+        }
+
+        if (text === '📌 ملخص التيمات') {
+          const user = await getUser(cfg, tgId);
+          if (!user || user.status !== 'active') return new Response('OK');
+
+          const [allUsers, allTeams] = await Promise.all([
+            sbFetch(cfg, 'hp_users?status=eq.active&select=department,team_name,role'),
+            sbFetch(cfg, 'hp_teams?select=department,team_name,leader_id,supervisor_id')
+          ]);
+
+          const targetDepts = isAdminOrOwner(user, tgId, cfg.ownerId)
+            ? Object.keys(DEPARTMENTS)
+            : [user.department];
+
+          const sections = targetDepts.map(dept => {
+            const deptTeams = (allTeams || []).filter(t => t.department === dept);
+            const deptUsers = (allUsers || []).filter(u => u.department === dept);
+            const hasHead = deptUsers.some(u => u.role === 'head');
+
+            if (deptTeams.length === 0) {
+              return `• **${DEPARTMENTS[dept]}** (${hasHead ? '👑 هيد موجود' : '⚠️ بدون هيد'}): لا توجد تيمات مسجلة بعد.`;
+            }
+
+            const tLines = deptTeams.map(t => {
+              const tMembers = deptUsers.filter(u => u.team_name === t.team_name && u.role === 'member');
+              const hasLeader = Boolean(t.leader_id);
+              const hasSup = Boolean(t.supervisor_id);
+              const statusBadges = [
+                hasLeader ? '⭐ ليدر' : '⚠️ ناقص ليدر',
+                hasSup ? '🛡️ مشرف' : 'بدون مشرف',
+                `👥 ${tMembers.length} عضو`
+              ].join(' | ');
+              return `  - **${t.team_name}**: ${statusBadges}`;
+            });
+
+            return `• **${DEPARTMENTS[dept]}** (${hasHead ? '👑 هيد موجود' : '⚠️ بدون هيد'}):\n${tLines.join('\n')}`;
+          });
+
+          await sendLongMessage(
+            cfg,
+            chatId,
+            `📌 **ملخص التيمات والالتزام:**\n\n${sections.join('\n\n')}`,
+            getMainKeyboard(user, tgId, cfg.ownerId)
+          );
+          return new Response('OK');
+        }
+
         if (text === '👥 عرض نطاق فريقي') {
           const user = await getUser(cfg, tgId);
           if (!user || user.status !== 'active') return new Response('OK');
 
-          let query = 'hp_users?status=eq.active';
-          if (user.role === 'leader') {
-            query += `&department=eq.${user.department}&team_name=eq.${encodeURIComponent(user.team_name)}`;
-          } else if (user.role === 'supervisor') {
-            query += `&department=eq.${user.department}&or=(supervisor_id.eq.${tgId},telegram_id.eq.${tgId})`;
-          } else if (user.role === 'head') {
-            query += `&department=eq.${user.department}`;
-          } else if (!['admin', 'owner'].includes(user.role)) {
-            return new Response('OK');
-          }
-
-          const members = await sbFetch(cfg, `${query}&order=role.asc`);
-          if (!members || members.length === 0) {
-            await tgCall(cfg, 'sendMessage', {
+          const members = await getScopedUsers(cfg, user, tgId);
+          if (members.length === 0) {
+            await tgSendSafe(cfg, {
               chat_id: chatId,
               text: 'لا يوجد أعضاء مسجلون في نطاقك حالياً.',
               reply_markup: getMainKeyboard(user, tgId, cfg.ownerId)
@@ -1055,15 +1802,47 @@ export default {
           }
 
           const list = members
-            .map((m, i) => `${i + 1}. **${m.full_name}** | ${ROLES_AR[m.role]} | تيم: ${m.team_name} | 📞 ${m.phone}`)
+            .map(
+              (m, i) =>
+                `${i + 1}. **${m.full_name}**\n` +
+                `   • ${ROLES_AR[m.role]} | ${DEPARTMENTS[m.department] || m.department} (${m.team_name})\n` +
+                `   • الفرقة ${m.academic_year} | تحذيرات: ${m.warnings_count || 0}/3 | 📞 \`${m.phone}\``
+            )
             .join('\n');
 
-          await tgCall(cfg, 'sendMessage', {
-            chat_id: chatId,
-            text: `👥 **الأعضاء في نطاق صلاحياتك (${members.length}):**\n\n${list}`,
-            parse_mode: 'Markdown',
-            reply_markup: getMainKeyboard(user, tgId, cfg.ownerId)
-          });
+          await sendLongMessage(
+            cfg,
+            chatId,
+            `👥 **الأعضاء في نطاق صلاحياتك (${members.length}):**\n\n${list}`,
+            getMainKeyboard(user, tgId, cfg.ownerId)
+          );
+          return new Response('OK');
+        }
+
+        if (text === '📞 دليل الأرقام') {
+          const user = await getUser(cfg, tgId);
+          if (!user || user.status !== 'active') return new Response('OK');
+
+          const members = await getScopedUsers(cfg, user, tgId);
+          if (members.length === 0) {
+            await tgSendSafe(cfg, {
+              chat_id: chatId,
+              text: 'لا توجد أرقام مسجلة في نطاقك حالياً.',
+              reply_markup: getMainKeyboard(user, tgId, cfg.ownerId)
+            });
+            return new Response('OK');
+          }
+
+          const lines = members.map(
+            (m, i) => `${i + 1}. **${m.full_name}** (${m.role} - ${m.team_name}): \`${m.phone}\``
+          );
+
+          await sendLongMessage(
+            cfg,
+            chatId,
+            `📞 **دليل أرقام الأعضاء (${members.length}) — اضغط على الرقم للنسخ:**\n\n${lines.join('\n')}`,
+            getMainKeyboard(user, tgId, cfg.ownerId)
+          );
           return new Response('OK');
         }
 
@@ -1072,36 +1851,46 @@ export default {
           if (!user || user.status !== 'active') return new Response('OK');
 
           const dept = user.department;
-          const deptUsers = await sbFetch(cfg, `hp_users?department=eq.${encodeURIComponent(dept)}&status=eq.active`);
-          const deptTeams = await sbFetch(cfg, `hp_teams?department=eq.${encodeURIComponent(dept)}`);
+          const [deptUsers, deptTeams] = await Promise.all([
+            sbFetch(cfg, `hp_users?department=eq.${encodeURIComponent(dept)}&status=eq.active&select=${USER_SELECT}`),
+            sbFetch(cfg, `hp_teams?department=eq.${encodeURIComponent(dept)}&select=department,team_name,leader_id,supervisor_id`)
+          ]);
 
           const heads = (deptUsers || []).filter(u => u.role === 'head');
           const sups = (deptUsers || []).filter(u => u.role === 'supervisor');
           const leaders = (deptUsers || []).filter(u => u.role === 'leader');
           const members = (deptUsers || []).filter(u => u.role === 'member');
 
-          const headText = heads.length ? heads.map(h => h.full_name).join('، ') : 'لم يُعيّن بعد';
-          const supText = sups.length ? sups.map(s => `${s.full_name} [${s.team_name}]`).join('، ') : 'لا يوجد';
-          const leaderText = leaders.length ? leaders.map(l => `${l.full_name} [${l.team_name}]`).join('، ') : 'لا يوجد';
+          const headText = heads.length
+            ? heads.map(h => `${h.full_name} (\`${h.phone}\`)`).join('، ')
+            : 'لم يُعيّن بعد';
+          const supText = sups.length
+            ? sups.map(s => `${s.full_name} [${s.team_name}] (\`${s.phone}\`)`).join('\n  ')
+            : 'لا يوجد';
+          const leaderText = leaders.length
+            ? leaders.map(l => `${l.full_name} [${l.team_name}] (\`${l.phone}\`)`).join('\n  ')
+            : 'لا يوجد';
 
           const teamsLines = (deptTeams || []).map(t => {
             const teamMembers = members.filter(m => m.team_name === t.team_name);
             const lObj = leaders.find(l => l.telegram_id === t.leader_id);
-            const mNames = teamMembers.map(m => m.full_name).join('، ');
-            return `• **${t.team_name}** (ليدر: ${lObj ? lObj.full_name : 'غير محدد'})\n  الأعضاء (${teamMembers.length}): ${mNames || 'لا يوجد'}`;
+            const mNames = teamMembers.map(m => `${m.full_name} (\`${m.phone}\`)`).join('\n    - ');
+            return (
+              `• **${t.team_name}** (ليدر: ${lObj ? `${lObj.full_name} \`${lObj.phone}\`` : 'غير محدد'})\n` +
+              `  الأعضاء (${teamMembers.length}):\n    - ${mNames || 'لا يوجد'}`
+            );
           });
 
-          await tgCall(cfg, 'sendMessage', {
-            chat_id: chatId,
-            text:
-              `🏢 **هيكلة تخصص ${DEPARTMENTS[dept]}**\n\n` +
+          await sendLongMessage(
+            cfg,
+            chatId,
+            `🏢 **هيكلة تخصص ${DEPARTMENTS[dept]}**\n\n` +
               `👑 **هيد التخصص:** ${headText}\n` +
-              `🛡️ **المشرفون:** ${supText}\n` +
-              `⭐ **الليدرز:** ${leaderText}\n\n` +
-              `📌 **التيمات المسجلة:**\n${teamsLines.length ? teamsLines.join('\n') : 'لا توجد تيمات مسجلة بعد'}`,
-            parse_mode: 'Markdown',
-            reply_markup: getMainKeyboard(user, tgId, cfg.ownerId)
-          });
+              `🛡️ **المشرفون:**\n  ${supText}\n` +
+              `⭐ **الليدرز:**\n  ${leaderText}\n\n` +
+              `📌 **التيمات المسجلة:**\n${teamsLines.length ? teamsLines.join('\n\n') : 'لا توجد تيمات مسجلة بعد'}`,
+            getMainKeyboard(user, tgId, cfg.ownerId)
+          );
           return new Response('OK');
         }
 
@@ -1109,9 +1898,9 @@ export default {
           const admin = await getUser(cfg, tgId);
           if (!isAdminOrOwner(admin, tgId, cfg.ownerId)) return new Response('OK');
 
-          const pendingUsers = await sbFetch(cfg, 'hp_users?status=eq.pending&limit=10');
+          const pendingUsers = await sbFetch(cfg, `hp_users?status=eq.pending&select=${USER_SELECT}&limit=10`);
           if (!pendingUsers || pendingUsers.length === 0) {
-            await tgCall(cfg, 'sendMessage', {
+            await tgSendSafe(cfg, {
               chat_id: chatId,
               text: '✅ لا توجد طلبات معلّقة حالياً.',
               reply_markup: getMainKeyboard(admin, tgId, cfg.ownerId)
@@ -1120,12 +1909,12 @@ export default {
           }
 
           for (const u of pendingUsers) {
-            await tgCall(cfg, 'sendMessage', {
+            await tgSendSafe(cfg, {
               chat_id: chatId,
               text:
                 `🆕 **طلب انضمام جديد:**\n` +
                 `• **الاسم:** ${u.full_name}\n` +
-                `• **التليفون:** ${u.phone}\n` +
+                `• **التليفون:** \`${u.phone}\`\n` +
                 `• **الفرقة:** ${u.academic_year}\n` +
                 `• **التخصص:** ${DEPARTMENTS[u.department]}\n` +
                 `• **الـ ID:** \`${u.telegram_id}\``,
@@ -1154,7 +1943,7 @@ export default {
           if (!isAdminOrOwner(admin, tgId, cfg.ownerId)) return new Response('OK');
 
           await setState(cfg, tgId, 'PROMOTE_ASK_ID', {});
-          await tgCall(cfg, 'sendMessage', {
+          await tgSendSafe(cfg, {
             chat_id: chatId,
             text: 'أرسل الآن **الـ Telegram ID** الخاص بالعضو المراد تفعيله أو ترقيته:',
             parse_mode: 'Markdown',
@@ -1173,11 +1962,12 @@ export default {
           const lines = Object.keys(DEPARTMENTS).map(dept => {
             const activeCount = all.filter(u => u.department === dept && u.status === 'active').length;
             const pendingCount = all.filter(u => u.department === dept && u.status === 'pending').length;
+            const suspendedCount = all.filter(u => u.department === dept && u.status === 'suspended').length;
             const hasHead = all.some(u => u.department === dept && u.role === 'head' && u.status === 'active') ? '👑 هيد مفعّل' : 'بدون هيد';
-            return `• **${DEPARTMENTS[dept]}**: ${activeCount} مفعّل | ${pendingCount} انتظار | ${hasHead}`;
+            return `• **${DEPARTMENTS[dept]}**: ${activeCount} مفعّل | ${pendingCount} انتظار | ${suspendedCount} مستبعد | ${hasHead}`;
           });
 
-          await tgCall(cfg, 'sendMessage', {
+          await tgSendSafe(cfg, {
             chat_id: chatId,
             text: `📊 **إحصائيات التخصصات في Hult Prize BATU:**\n\n${lines.join('\n')}`,
             parse_mode: 'Markdown',
@@ -1189,62 +1979,223 @@ export default {
         // ==========================================
         // 3. خطوات المحادثة التفاعلية (State Machine)
         // ==========================================
-        const state = await getState(cfg, tgId);
+        const [state, currentUser] = await Promise.all([getState(cfg, tgId), getUser(cfg, tgId)]);
         if (!state) {
-          const user = await getUser(cfg, tgId);
-          await tgCall(cfg, 'sendMessage', {
+          await tgSendSafe(cfg, {
             chat_id: chatId,
             text: 'اختر من القائمة بالأسفل أو اضغط /start للبدء 👇',
-            reply_markup: getMainKeyboard(user, tgId, cfg.ownerId)
+            reply_markup: getMainKeyboard(currentUser, tgId, cfg.ownerId)
           });
           return new Response('OK');
         }
 
-        // استقبال تشكيل التيم من الليدر وإرساله للإدارة مع زرار ربط مباشر
-        if (state.step === 'LEADER_SEND_ROSTER') {
-          const leader = await getUser(cfg, tgId);
-          await clearState(cfg, tgId);
-          if (!leader) return new Response('OK');
-
-          const admins = await sbFetch(cfg, 'hp_users?role=in.(admin,owner)&status=eq.active&select=telegram_id');
-          const notifyIds = new Set([cfg.ownerId, ...(admins || []).map(a => a.telegram_id)].filter(Boolean));
-
-          for (const adminId of notifyIds) {
-            await tgCall(cfg, 'sendMessage', {
-              chat_id: adminId,
-              text:
-                `📋 **تشكيل تيم مرسل من الليدر**\n\n` +
-                `• **الليدر:** ${leader.full_name} (\`${leader.telegram_id}\`)\n` +
-                `• **التخصص:** ${DEPARTMENTS[leader.department]}\n` +
-                `• **التيم الحالي:** ${leader.team_name}\n\n` +
-                `📝 **البيانات المرسلة:**\n${text}`,
-              parse_mode: 'Markdown',
-              reply_markup: {
-                inline_keyboard: [
-                  [
-                    {
-                      text: '🔗 ربط هذا التشكيل بالبحث والأسماء',
-                      callback_data: `sl_start_${leader.department}_${leader.telegram_id}`
-                    }
-                  ]
-                ]
-              }
-            });
+        if (state.step === 'WARN_SEARCH_USER') {
+          const deptFilter = isAdminOrOwner(currentUser, tgId, cfg.ownerId) ? null : currentUser?.department;
+          let matches = await searchUsersByName(cfg, text, deptFilter);
+          if (currentUser && currentUser.role === 'leader') {
+            matches = matches.filter(m => m.team_name === currentUser.team_name);
           }
 
-          await tgCall(cfg, 'sendMessage', {
+          if (!matches.length) {
+            await tgSendSafe(cfg, {
+              chat_id: chatId,
+              text: `❌ لم أجد عضواً في نطاقك باسم "${text}". اكتب جزء آخر من الاسم:`
+            });
+            return new Response('OK');
+          }
+
+          await sendSearchMatches(
+            cfg,
+            chatId,
+            `⚠️ اختر العضو لتسجيل تحذير غياب لـ "${text}":`,
+            matches,
+            'warn_pick'
+          );
+          return new Response('OK');
+        }
+
+        if (state.step === 'WARN_REASON') {
+          const { targetId } = state.data;
+          await clearState(cfg, tgId);
+
+          if (!currentUser || !canIssueWarnings(currentUser, tgId, cfg.ownerId)) return new Response('OK');
+          const targetUser = await getUser(cfg, targetId);
+          if (!targetUser) return new Response('OK');
+
+          const updatedUser = await applyAbsenceWarning(cfg, currentUser, targetUser, text);
+
+          await tgSendSafe(cfg, {
             chat_id: chatId,
-            text: '✅ تم إرسال تشكيل تيمك للإدارة بنجاح، وسيتم ربطهم وتأكيد ذلك لك قريباً.',
-            reply_markup: getMainKeyboard(leader, tgId, cfg.ownerId)
+            text:
+              `✅ تم تسجيل تحذير الغياب لـ **${updatedUser.full_name}**.\n` +
+              `• **عدد التحذيرات:** ${updatedUser.warnings_count} / 3\n` +
+              `• **الحالة الحالية:** ${updatedUser.status === 'suspended' ? '⛔ مستبعد / موقوف' : 'نشط'}`,
+            parse_mode: 'Markdown',
+            reply_markup: getMainKeyboard(currentUser, tgId, cfg.ownerId)
           });
           return new Response('OK');
         }
 
-        // --- خطوات معالج الربط بالبحث والأسماء ---
+        if (state.step === 'WHIST_SEARCH_USER') {
+          await clearState(cfg, tgId);
+          const deptFilter = isAdminOrOwner(currentUser, tgId, cfg.ownerId) ? null : currentUser?.department;
+          let matches = await searchUsersByName(cfg, text, deptFilter);
+          if (currentUser && currentUser.role === 'leader') {
+            matches = matches.filter(m => m.team_name === currentUser.team_name);
+          }
+
+          if (!matches.length) {
+            await tgSendSafe(cfg, {
+              chat_id: chatId,
+              text: `❌ لم أجد عضواً في نطاقك باسم "${text}".`,
+              reply_markup: getMainKeyboard(currentUser, tgId, cfg.ownerId)
+            });
+            return new Response('OK');
+          }
+
+          if (matches.length === 1) {
+            const warnings = await getWarningHistory(cfg, matches[0].telegram_id);
+            await sendLongMessage(
+              cfg,
+              chatId,
+              formatWarningHistory(matches[0], warnings),
+              getMainKeyboard(currentUser, tgId, cfg.ownerId)
+            );
+            return new Response('OK');
+          }
+
+          await sendSearchMatches(
+            cfg,
+            chatId,
+            `📜 اختر العضو لعرض سجل تحذيراته لـ "${text}":`,
+            matches,
+            'whist_pick'
+          );
+          return new Response('OK');
+        }
+
+        if (state.step === 'MGMT_SEARCH_USER') {
+          await clearState(cfg, tgId);
+          const asNum = Number(text);
+          if (asNum && String(asNum) === text) {
+            const u = await getUser(cfg, asNum);
+            if (!u) {
+              await tgSendSafe(cfg, { chat_id: chatId, text: '❌ لم يتم العثور على هذا الـ ID.' });
+              return new Response('OK');
+            }
+            await showMemberManagementCard(cfg, chatId, u);
+            return new Response('OK');
+          }
+
+          const matches = await searchUsersByName(cfg, text);
+          if (matches.length === 0) {
+            await tgSendSafe(cfg, { chat_id: chatId, text: `❌ لا توجد نتائج باسم "${text}".` });
+            return new Response('OK');
+          }
+          if (matches.length === 1) {
+            await showMemberManagementCard(cfg, chatId, matches[0]);
+            return new Response('OK');
+          }
+
+          await sendSearchMatches(
+            cfg,
+            chatId,
+            `🔎 اختر العضو المطلوب إدارته لـ "${text}":`,
+            matches,
+            'mgmt_pick'
+          );
+          return new Response('OK');
+        }
+
+        if (state.step === 'MGMT_MOVE_TEAM') {
+          const { targetId, newDept } = state.data;
+          const newTeam = text;
+          await clearState(cfg, tgId);
+
+          const deptHeadId = await findDeptHeadId(cfg, newDept);
+          const updated = await sbFetch(cfg, `hp_users?telegram_id=eq.${targetId}&select=${USER_SELECT}`, {
+            method: 'PATCH',
+            body: JSON.stringify({
+              department: newDept,
+              team_name: newTeam,
+              head_id: deptHeadId
+            })
+          });
+
+          if (updated && updated[0]) {
+            const u = updated[0];
+            await tgSendSafe(cfg, {
+              chat_id: chatId,
+              text: `✅ تم نقل **${u.full_name}** إلى **${DEPARTMENTS[newDept]}** — تيم **${newTeam}**.`,
+              parse_mode: 'Markdown'
+            });
+            await tgSendSafe(cfg, {
+              chat_id: targetId,
+              text: `🚚 تم نقلك إلى تخصص **${DEPARTMENTS[newDept]}** — تيم **${newTeam}**.`,
+              parse_mode: 'Markdown',
+              reply_markup: getMainKeyboard(u, targetId, cfg.ownerId)
+            });
+          }
+          return new Response('OK');
+        }
+
+        if (state.step === 'BCAST_MSG') {
+          const { target } = state.data;
+          await setState(cfg, tgId, 'BCAST_CONFIRM', { target, messageText: text });
+          await tgSendSafe(cfg, {
+            chat_id: chatId,
+            text:
+              `📢 **معاينة الإعلان قبل البث:**\n` +
+              `• **الفئة المستهدفة:** ${target}\n\n` +
+              `---\n${text}\n---`,
+            parse_mode: 'Markdown',
+            reply_markup: {
+              inline_keyboard: [
+                [
+                  { text: '✅ تأكيد وإرسال البث', callback_data: 'bcast_confirm' },
+                  { text: '❌ إلغاء', callback_data: 'bcast_cancel' }
+                ]
+              ]
+            }
+          });
+          return new Response('OK');
+        }
+
+        if (state.step === 'LEADER_SEND_ROSTER') {
+          await clearState(cfg, tgId);
+          if (!currentUser) return new Response('OK');
+
+          await notifyAdminsAndOwner(
+            cfg,
+            `📋 **تشكيل تيم مرسل من الليدر**\n\n` +
+              `• **الليدر:** ${currentUser.full_name} (\`${currentUser.phone}\` | \`${currentUser.telegram_id}\`)\n` +
+              `• **التخصص:** ${DEPARTMENTS[currentUser.department]}\n` +
+              `• **التيم الحالي:** ${currentUser.team_name}\n\n` +
+              `📝 **البيانات المرسلة:**\n${text}`,
+            {
+              inline_keyboard: [
+                [
+                  {
+                    text: '🔗 ربط هذا التشكيل بالبحث والأسماء',
+                    callback_data: `sl_start_${currentUser.department}_${currentUser.telegram_id}`
+                  }
+                ]
+              ]
+            }
+          );
+
+          await tgSendSafe(cfg, {
+            chat_id: chatId,
+            text: '✅ تم إرسال تشكيل تيمك للإدارة بنجاح، وسيتم ربطهم وتأكيد ذلك لك قريباً.',
+            reply_markup: getMainKeyboard(currentUser, tgId, cfg.ownerId)
+          });
+          return new Response('OK');
+        }
+
         if (state.step === 'SL_TEAM_NAME') {
           const nextData = { ...state.data, teamName: text };
           await setState(cfg, tgId, 'SL_SEARCH_HEAD', nextData);
-          await tgCall(cfg, 'sendMessage', {
+          await tgSendSafe(cfg, {
             chat_id: chatId,
             text:
               `📌 التيم: **${text}**\n\n` +
@@ -1260,7 +2211,7 @@ export default {
         if (state.step === 'SL_SEARCH_HEAD') {
           const matches = await searchUsersByName(cfg, text, state.data.department);
           if (matches.length === 0) {
-            await tgCall(cfg, 'sendMessage', {
+            await tgSendSafe(cfg, {
               chat_id: chatId,
               text: `❌ لم أجد أحداً باسم "${text}". اكتب جزء آخر من الاسم أو اضغط تخطي:`,
               reply_markup: {
@@ -1284,7 +2235,7 @@ export default {
         if (state.step === 'SL_SEARCH_SUP') {
           const matches = await searchUsersByName(cfg, text, state.data.department);
           if (matches.length === 0) {
-            await tgCall(cfg, 'sendMessage', {
+            await tgSendSafe(cfg, {
               chat_id: chatId,
               text: `❌ لم أجد أحداً باسم "${text}". اكتب اسماً آخر أو اضغط تخطي:`,
               reply_markup: {
@@ -1308,7 +2259,7 @@ export default {
         if (state.step === 'SL_SEARCH_LEADER') {
           const matches = await searchUsersByName(cfg, text, state.data.department);
           if (matches.length === 0) {
-            await tgCall(cfg, 'sendMessage', {
+            await tgSendSafe(cfg, {
               chat_id: chatId,
               text: `❌ لم أجد أحداً باسم "${text}". اكتب جزء آخر من اسم الليدر:`
             });
@@ -1344,11 +2295,10 @@ export default {
               const u = matches[0];
               if (!memberIds.includes(u.telegram_id)) {
                 memberIds.push(u.telegram_id);
-                memberNames.push(u.full_name);
+                memberNames.push(`${u.full_name} (${u.phone})`);
               }
-              addedNow.push(u.full_name);
+              addedNow.push(`${u.full_name} (${u.phone})`);
             } else {
-              // لو في أكتر من تطابق، اعرض أزرار اختيار لهذا الاسم
               await sendSearchMatches(
                 cfg,
                 chatId,
@@ -1370,7 +2320,7 @@ export default {
           if (notFound.length) replyMsg += `⚠️ لم يتم العثور على: **${notFound.join('، ')}** (تأكد أنهم سجلوا في البوت بـ /start)\n`;
           replyMsg += `\nإجمالي الأعضاء المحددين للتيم: **${memberIds.length}**\nأرسل أسماء إضافية أو اضغط **إنهاء وحفظ الربط** 👇`;
 
-          await tgCall(cfg, 'sendMessage', {
+          await tgSendSafe(cfg, {
             chat_id: chatId,
             text: replyMsg,
             parse_mode: 'Markdown',
@@ -1381,11 +2331,10 @@ export default {
           return new Response('OK');
         }
 
-        // --- خطوات التسجيل والترقية المعتادة ---
         if (state.step === 'FULL_NAME') {
           const parts = text.split(/\s+/).filter(Boolean);
           if (parts.length < 2) {
-            await tgCall(cfg, 'sendMessage', {
+            await tgSendSafe(cfg, {
               chat_id: chatId,
               text: '⚠️ من فضلك اكتب اسمك الثلاثي بشكل صحيح:',
               reply_markup: getMainKeyboard(null, tgId, cfg.ownerId)
@@ -1393,7 +2342,7 @@ export default {
             return new Response('OK');
           }
           await setState(cfg, tgId, 'PHONE', { full_name: text });
-          await tgCall(cfg, 'sendMessage', {
+          await tgSendSafe(cfg, {
             chat_id: chatId,
             text: '📱 ممتاز! اكتب الآن **رقم تليفونك** (يفضل عليه واتساب):',
             parse_mode: 'Markdown',
@@ -1404,7 +2353,7 @@ export default {
 
         if (state.step === 'PHONE') {
           if (!/^[0-9+]{10,15}$/.test(text)) {
-            await tgCall(cfg, 'sendMessage', {
+            await tgSendSafe(cfg, {
               chat_id: chatId,
               text: '⚠️ رقم التليفون غير صحيح، اكتب الرقم بالأرقام فقط (مثال: 01012345678):',
               reply_markup: getMainKeyboard(null, tgId, cfg.ownerId)
@@ -1412,7 +2361,7 @@ export default {
             return new Response('OK');
           }
           await setState(cfg, tgId, 'ACADEMIC_YEAR', { ...state.data, phone: text });
-          await tgCall(cfg, 'sendMessage', {
+          await tgSendSafe(cfg, {
             chat_id: chatId,
             text: '🎓 اختر **الفرقة الدراسية** الخاصة بك:',
             parse_mode: 'Markdown',
@@ -1435,7 +2384,7 @@ export default {
         if (state.step === 'PROMOTE_ASK_ID') {
           const targetId = Number(text);
           if (!targetId) {
-            await tgCall(cfg, 'sendMessage', { chat_id: chatId, text: '⚠️ أرسل رقم ID صحيح:' });
+            await tgSendSafe(cfg, { chat_id: chatId, text: '⚠️ أرسل رقم ID صحيح:' });
             return new Response('OK');
           }
 
@@ -1443,18 +2392,19 @@ export default {
           await clearState(cfg, tgId);
 
           if (!targetUser) {
-            await tgCall(cfg, 'sendMessage', {
+            await tgSendSafe(cfg, {
               chat_id: chatId,
               text: '❌ هذا الـ ID غير مسجل في البوت بعد. اطلب منه يضغط /start الأول.'
             });
             return new Response('OK');
           }
 
-          await tgCall(cfg, 'sendMessage', {
+          await tgSendSafe(cfg, {
             chat_id: chatId,
             text:
               `👤 **بيانات العضو:**\n` +
               `• **الاسم:** ${targetUser.full_name}\n` +
+              `• **التليفون:** \`${targetUser.phone}\`\n` +
               `• **التخصص:** ${DEPARTMENTS[targetUser.department]}\n` +
               `• **الرتبة الحالية:** ${ROLES_AR[targetUser.role]} (${targetUser.status})\n\n` +
               `اختر الرتبة الجديدة لتفعيلها وإرسال إشعار له:`,
@@ -1486,7 +2436,7 @@ export default {
 
           const deptHeadId = await findDeptHeadId(cfg, targetUser.department);
 
-          const updated = await sbFetch(cfg, `hp_users?telegram_id=eq.${targetId}`, {
+          const updated = await sbFetch(cfg, `hp_users?telegram_id=eq.${targetId}&select=${USER_SELECT}`, {
             method: 'PATCH',
             body: JSON.stringify({
               role: newRole,
@@ -1506,16 +2456,16 @@ export default {
 
           if (updated && updated[0]) {
             const u = updated[0];
-            await tgCall(cfg, 'sendMessage', {
+            await tgSendSafe(cfg, {
               chat_id: chatId,
               text:
-                `✅ تم تحديث رتبة **${u.full_name}** إلى **${ROLES_AR[newRole]}**\n` +
+                `✅ تم تحديث رتبة **${u.full_name}** (\`${u.phone}\`) إلى **${ROLES_AR[newRole]}**\n` +
                 `• **التخصص:** ${DEPARTMENTS[u.department]}\n` +
                 `• **التيم:** ${teamName}`,
               parse_mode: 'Markdown'
             });
 
-            await tgCall(cfg, 'sendMessage', {
+            await tgSendSafe(cfg, {
               chat_id: targetId,
               text:
                 `🎉 **مبروك يا ${u.full_name}!**\n\n` +
@@ -1527,13 +2477,23 @@ export default {
               parse_mode: 'Markdown',
               reply_markup: getMainKeyboard(u, targetId, cfg.ownerId)
             });
+
+            await notifyDepartmentHeads(
+              cfg,
+              u.department,
+              `🎖️ **ترقية / تعيين في تخصصك (${DEPARTMENTS[u.department]}):**\n` +
+                `• **الاسم:** ${u.full_name} (\`${u.phone}\`)\n` +
+                `• **الرتبة:** ${ROLES_AR[newRole]}\n` +
+                `• **التيم:** ${teamName}`,
+              targetId
+            );
           }
           return new Response('OK');
         }
       }
     } catch (err) {
       if (chatId && cfg.botToken) {
-        await tgCall(cfg, 'sendMessage', {
+        await tgSendSafe(cfg, {
           chat_id: chatId,
           text: `⚠️ خطأ تقني: ${err.message}`
         });
