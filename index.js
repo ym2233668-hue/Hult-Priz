@@ -135,7 +135,6 @@ async function sendLongMessage(cfg, chatId, text, replyMarkup = null) {
   }
 }
 
-// إرسال على دفعات متوازية لتحمل الأعداد الكبيرة بدون ضرب Rate Limit تليجرام
 async function sendInBatches(cfg, chatIds, buildPayload, batchSize = 15, delayMs = 650) {
   const uniqueIds = Array.from(new Set((chatIds || []).filter(Boolean)));
   let sentCount = 0;
@@ -169,6 +168,10 @@ function canIssueWarnings(user, tgId, ownerId) {
     isAdminOrOwner(user, tgId, ownerId) ||
     (user && ['leader', 'supervisor', 'head'].includes(user.role) && user.status === 'active')
   );
+}
+
+function canViewDepartmentOverview(user, tgId, ownerId) {
+  return isAdminOrOwner(user, tgId, ownerId) || (user && user.role === 'head' && user.status === 'active');
 }
 
 async function notifyAdminsAndOwner(cfg, text, replyMarkup = null) {
@@ -368,6 +371,10 @@ function getMainKeyboard(user, tgId, ownerId) {
   if (['leader', 'supervisor', 'head', 'admin', 'owner'].includes(user.role)) {
     keyboard.push([{ text: '⚠️ تحذير غياب' }, { text: '📜 سجل التحذيرات' }]);
     keyboard.push([{ text: '👥 عرض نطاق فريقي' }, { text: '📞 دليل الأرقام' }]);
+  }
+
+  // هيكلة التخصص الكاملة وملخص التيمات للهيد والأدمن والأونر فقط
+  if (['head', 'admin', 'owner'].includes(user.role)) {
     keyboard.push([{ text: '🏢 هيكلة تخصصي' }, { text: '📌 ملخص التيمات' }]);
   }
 
@@ -567,9 +574,6 @@ export default {
     const chatId = update?.message?.chat?.id || update?.callback_query?.message?.chat?.id;
 
     try {
-      // ==========================================
-      // 1. معالجة الأزرار المدمجة (Inline Buttons)
-      // ==========================================
       if (update.callback_query) {
         const cb = update.callback_query;
         const tgId = cb.from.id;
@@ -830,9 +834,6 @@ export default {
           return new Response('OK');
         }
 
-        // ====================================================
-        // مسار تحذيرات الغياب وسجل التحذيرات
-        // ====================================================
         if (data.startsWith('warn_pick_')) {
           const [issuer, targetUser] = await Promise.all([
             getUser(cfg, tgId),
@@ -880,9 +881,6 @@ export default {
           return new Response('OK');
         }
 
-        // ====================================================
-        // مسار إدارة الأعضاء والتيمات
-        // ====================================================
         if (data.startsWith('mgmt_pick_')) {
           const [admin, targetUser] = await Promise.all([
             getUser(cfg, tgId),
@@ -1054,9 +1052,6 @@ export default {
           return new Response('OK');
         }
 
-        // ====================================================
-        // مسار بث الإعلانات الموجّهة (Broadcast بالدفعات)
-        // ====================================================
         if (data.startsWith('bcast_target_')) {
           const admin = await getUser(cfg, tgId);
           if (!isAdminOrOwner(admin, tgId, cfg.ownerId)) return new Response('OK');
@@ -1116,9 +1111,6 @@ export default {
           return new Response('OK');
         }
 
-        // ====================================================
-        // مسار الربط بالبحث والأسماء
-        // ====================================================
         if (data.startsWith('sl_start_')) {
           const parts = data.split('_');
           const dept = parts[2];
@@ -1446,9 +1438,6 @@ export default {
         return new Response('OK');
       }
 
-      // ==========================================
-      // 2. معالجة الرسائل النصية والزراير الدائمة
-      // ==========================================
       if (update.message && update.message.text) {
         const msg = update.message;
         const tgId = msg.from.id;
@@ -1591,9 +1580,9 @@ export default {
             user.leader_id ? getUser(cfg, user.leader_id) : Promise.resolve(null)
           ]);
 
-          const headName = h ? `${h.full_name} (\`${h.phone}\`)` : 'غير محدد';
-          const supName = s ? `${s.full_name} (\`${s.phone}\`)` : 'غير محدد';
-          const leaderName = l ? `${l.full_name} (\`${l.phone}\`)` : 'غير محدد';
+          const headName = h ? `${h.full_name} - \`${h.phone}\`` : 'غير محدد';
+          const supName = s ? `${s.full_name} - \`${s.phone}\`` : 'غير محدد';
+          const leaderName = l ? `${l.full_name} - \`${l.phone}\`` : 'غير محدد';
 
           await tgSendSafe(cfg, {
             chat_id: chatId,
@@ -1743,7 +1732,7 @@ export default {
 
         if (text === '📌 ملخص التيمات') {
           const user = await getUser(cfg, tgId);
-          if (!user || user.status !== 'active') return new Response('OK');
+          if (!canViewDepartmentOverview(user, tgId, cfg.ownerId)) return new Response('OK');
 
           const [allUsers, allTeams] = await Promise.all([
             sbFetch(cfg, 'hp_users?status=eq.active&select=department,team_name,role'),
@@ -1848,7 +1837,7 @@ export default {
 
         if (text === '🏢 هيكلة تخصصي') {
           const user = await getUser(cfg, tgId);
-          if (!user || user.status !== 'active') return new Response('OK');
+          if (!canViewDepartmentOverview(user, tgId, cfg.ownerId)) return new Response('OK');
 
           const dept = user.department;
           const [deptUsers, deptTeams] = await Promise.all([
@@ -1862,21 +1851,21 @@ export default {
           const members = (deptUsers || []).filter(u => u.role === 'member');
 
           const headText = heads.length
-            ? heads.map(h => `${h.full_name} (\`${h.phone}\`)`).join('، ')
+            ? heads.map(h => `${h.full_name} - \`${h.phone}\``).join('، ')
             : 'لم يُعيّن بعد';
           const supText = sups.length
-            ? sups.map(s => `${s.full_name} [${s.team_name}] (\`${s.phone}\`)`).join('\n  ')
+            ? sups.map(s => `${s.full_name} [${s.team_name}] - \`${s.phone}\``).join('\n  ')
             : 'لا يوجد';
           const leaderText = leaders.length
-            ? leaders.map(l => `${l.full_name} [${l.team_name}] (\`${l.phone}\`)`).join('\n  ')
+            ? leaders.map(l => `${l.full_name} [${l.team_name}] - \`${l.phone}\``).join('\n  ')
             : 'لا يوجد';
 
           const teamsLines = (deptTeams || []).map(t => {
             const teamMembers = members.filter(m => m.team_name === t.team_name);
             const lObj = leaders.find(l => l.telegram_id === t.leader_id);
-            const mNames = teamMembers.map(m => `${m.full_name} (\`${m.phone}\`)`).join('\n    - ');
+            const mNames = teamMembers.map(m => `${m.full_name} - \`${m.phone}\``).join('\n    - ');
             return (
-              `• **${t.team_name}** (ليدر: ${lObj ? `${lObj.full_name} \`${lObj.phone}\`` : 'غير محدد'})\n` +
+              `• **${t.team_name}** | الليدر: ${lObj ? `${lObj.full_name} - \`${lObj.phone}\`` : 'غير محدد'}\n` +
               `  الأعضاء (${teamMembers.length}):\n    - ${mNames || 'لا يوجد'}`
             );
           });
@@ -1976,9 +1965,6 @@ export default {
           return new Response('OK');
         }
 
-        // ==========================================
-        // 3. خطوات المحادثة التفاعلية (State Machine)
-        // ==========================================
         const [state, currentUser] = await Promise.all([getState(cfg, tgId), getUser(cfg, tgId)]);
         if (!state) {
           await tgSendSafe(cfg, {
