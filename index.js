@@ -174,6 +174,32 @@ function canViewDepartmentOverview(user, tgId, ownerId) {
   return isAdminOrOwner(user, tgId, ownerId) || (user && user.role === 'head' && user.status === 'active');
 }
 
+async function renameTeamCascade(cfg, department, oldTeamName, newTeamName, leaderId = null) {
+  const cleanNew = newTeamName.trim();
+  if (!cleanNew || cleanNew === oldTeamName) return;
+
+  const teamFilter = leaderId
+    ? `hp_teams?department=eq.${encodeURIComponent(department)}&leader_id=eq.${leaderId}`
+    : `hp_teams?department=eq.${encodeURIComponent(department)}&team_name=eq.${encodeURIComponent(oldTeamName)}`;
+
+  const usersFilter = leaderId
+    ? `hp_users?department=eq.${encodeURIComponent(department)}&or=(telegram_id.eq.${leaderId},leader_id.eq.${leaderId})`
+    : `hp_users?department=eq.${encodeURIComponent(department)}&team_name=eq.${encodeURIComponent(oldTeamName)}`;
+
+  await Promise.all([
+    sbFetch(cfg, teamFilter, {
+      method: 'PATCH',
+      prefer: 'return=minimal',
+      body: JSON.stringify({ team_name: cleanNew })
+    }),
+    sbFetch(cfg, usersFilter, {
+      method: 'PATCH',
+      prefer: 'return=minimal',
+      body: JSON.stringify({ team_name: cleanNew })
+    })
+  ]);
+}
+
 async function notifyAdminsAndOwner(cfg, text, replyMarkup = null) {
   const admins = await sbFetch(cfg, 'hp_users?role=in.(admin,owner)&status=eq.active&select=telegram_id');
   const notifyIds = [cfg.ownerId, ...(admins || []).map(a => a.telegram_id)].filter(Boolean);
@@ -357,15 +383,16 @@ function getMainKeyboard(user, tgId, ownerId) {
   }
 
   const keyboard = [
-    [{ text: '👤 بياناتي ورتبتي' }, { text: '🆔 الحصول على الـ ID الخاص بي' }]
+    [{ text: '👤 بياناتي ورتبتي' }, { text: '✏️ تعديل بياناتي' }],
+    [{ text: '🆔 الحصول على الـ ID الخاص بي' }]
   ];
 
   if (user.role === 'leader') {
-    keyboard.push([{ text: '📤 إرسال تشكيل تيمي للإدارة' }]);
+    keyboard.push([{ text: '📤 إرسال تشكيل تيمي للإدارة' }, { text: '✏️ تعديل اسم تيمي' }]);
   }
 
   if (user.role === 'supervisor') {
-    keyboard.push([{ text: '🔗 ربط تيم في تخصصي' }]);
+    keyboard.push([{ text: '🔗 ربط تيم في تخصصي' }, { text: '✏️ تعديل اسم تيم' }]);
   }
 
   if (['leader', 'supervisor', 'head', 'admin', 'owner'].includes(user.role)) {
@@ -373,9 +400,9 @@ function getMainKeyboard(user, tgId, ownerId) {
     keyboard.push([{ text: '👥 عرض نطاق فريقي' }, { text: '📞 دليل الأرقام' }]);
   }
 
-  // هيكلة التخصص الكاملة وملخص التيمات للهيد والأدمن والأونر فقط
   if (['head', 'admin', 'owner'].includes(user.role)) {
     keyboard.push([{ text: '🏢 هيكلة تخصصي' }, { text: '📌 ملخص التيمات' }]);
+    keyboard.push([{ text: '✏️ تعديل اسم تيم' }]);
   }
 
   if (isAdminOrOwner(user, tgId, ownerId)) {
@@ -581,6 +608,96 @@ export default {
         const data = cb.data;
 
         await tgCall(cfg, 'answerCallbackQuery', { callback_query_id: cb.id });
+
+        if (data === 'edit_field_name') {
+          await setState(cfg, tgId, 'EDIT_FULL_NAME', {});
+          await tgCall(cfg, 'editMessageText', {
+            chat_id: chatId,
+            message_id: messageId,
+            text: '✍️ اكتب **اسمك الثلاثي الجديد** بالكامل:',
+            parse_mode: 'Markdown'
+          });
+          return new Response('OK');
+        }
+
+        if (data === 'edit_field_phone') {
+          await setState(cfg, tgId, 'EDIT_PHONE', {});
+          await tgCall(cfg, 'editMessageText', {
+            chat_id: chatId,
+            message_id: messageId,
+            text: '📱 اكتب **رقم التليفون الجديد** (أرقام فقط، مثال: 01012345678):',
+            parse_mode: 'Markdown'
+          });
+          return new Response('OK');
+        }
+
+        if (data === 'edit_field_year') {
+          await tgCall(cfg, 'editMessageText', {
+            chat_id: chatId,
+            message_id: messageId,
+            text: '🎓 اختر **الفرقة الدراسية الجديدة**:',
+            parse_mode: 'Markdown',
+            reply_markup: {
+              inline_keyboard: [
+                [
+                  { text: 'الفرقة الأولى', callback_data: 'edit_year_1' },
+                  { text: 'الفرقة الثانية', callback_data: 'edit_year_2' }
+                ],
+                [
+                  { text: 'الفرقة الثالثة', callback_data: 'edit_year_3' },
+                  { text: 'الفرقة الرابعة', callback_data: 'edit_year_4' }
+                ]
+              ]
+            }
+          });
+          return new Response('OK');
+        }
+
+        if (data.startsWith('edit_year_')) {
+          const newYear = data.replace('edit_year_', '');
+          const updated = await sbFetch(cfg, `hp_users?telegram_id=eq.${tgId}&select=${USER_SELECT}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ academic_year: newYear })
+          });
+          const u = updated && updated[0] ? updated[0] : null;
+          await tgCall(cfg, 'editMessageText', {
+            chat_id: chatId,
+            message_id: messageId,
+            text: `✅ تم تحديث الفرقة الدراسية إلى **الفرقة ${newYear}**.`,
+            parse_mode: 'Markdown'
+          });
+          if (u) {
+            await tgSendSafe(cfg, {
+              chat_id: chatId,
+              text: 'تم تحديث بياناتك 👇',
+              reply_markup: getMainKeyboard(u, tgId, cfg.ownerId)
+            });
+          }
+          return new Response('OK');
+        }
+
+        if (data.startsWith('rnteam_pick_')) {
+          const teamId = Number(data.replace('rnteam_pick_', ''));
+          const rows = await sbFetch(cfg, `hp_teams?id=eq.${teamId}&limit=1`);
+          const team = rows && rows[0] ? rows[0] : null;
+          if (!team) return new Response('OK');
+
+          await setState(cfg, tgId, 'RNTEAM_NEW_NAME', {
+            department: team.department,
+            oldTeamName: team.team_name,
+            leaderId: team.leader_id || null
+          });
+
+          await tgCall(cfg, 'editMessageText', {
+            chat_id: chatId,
+            message_id: messageId,
+            text:
+              `✏️ تعديل اسم التيم: **${team.team_name}** (${DEPARTMENTS[team.department] || team.department})\n\n` +
+              `اكتب الآن **الاسم الجديد للتيم**:`,
+            parse_mode: 'Markdown'
+          });
+          return new Response('OK');
+        }
 
         if (data.startsWith('reg_year_')) {
           const state = await getState(cfg, tgId);
@@ -1605,6 +1722,91 @@ export default {
           return new Response('OK');
         }
 
+        if (text === '✏️ تعديل بياناتي') {
+          const user = await getUser(cfg, tgId);
+          if (!user || user.status !== 'active') return new Response('OK');
+
+          await tgSendSafe(cfg, {
+            chat_id: chatId,
+            text:
+              `✏️ **تعديل بياناتك الشخصية**\n\n` +
+              `• **الاسم الحالي:** ${user.full_name}\n` +
+              `• **التليفون الحالي:** \`${user.phone}\`\n` +
+              `• **الفرقة الحالية:** الفرقة ${user.academic_year}\n\n` +
+              `اختر البيان الذي تريد تعديله:`,
+            parse_mode: 'Markdown',
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: '👤 الاسم الثلاثي', callback_data: 'edit_field_name' }],
+                [{ text: '📱 رقم التليفون', callback_data: 'edit_field_phone' }],
+                [{ text: '🎓 الفرقة الدراسية', callback_data: 'edit_field_year' }]
+              ]
+            }
+          });
+          return new Response('OK');
+        }
+
+        if (text === '✏️ تعديل اسم تيمي') {
+          const leader = await getUser(cfg, tgId);
+          if (!leader || leader.status !== 'active' || leader.role !== 'leader') return new Response('OK');
+
+          await setState(cfg, tgId, 'RNTEAM_NEW_NAME', {
+            department: leader.department,
+            oldTeamName: leader.team_name,
+            leaderId: tgId
+          });
+
+          await tgSendSafe(cfg, {
+            chat_id: chatId,
+            text:
+              `✏️ **تعديل اسم تيمك**\n` +
+              `• **الاسم الحالي للتيم:** ${leader.team_name}\n\n` +
+              `اكتب الآن **الاسم الجديد للتيم** (سيتم تحديثه تلقائياً عند كل أعضاء تيمك):`,
+            parse_mode: 'Markdown',
+            reply_markup: getMainKeyboard(leader, tgId, cfg.ownerId)
+          });
+          return new Response('OK');
+        }
+
+        if (text === '✏️ تعديل اسم تيم') {
+          const actor = await getUser(cfg, tgId);
+          if (!actor || actor.status !== 'active' || !['supervisor', 'head', 'admin', 'owner'].includes(actor.role)) {
+            return new Response('OK');
+          }
+
+          let query = 'hp_teams?select=id,department,team_name,leader_id,supervisor_id';
+          if (actor.role === 'supervisor') {
+            query += `&department=eq.${encodeURIComponent(actor.department)}&supervisor_id=eq.${tgId}`;
+          } else if (actor.role === 'head') {
+            query += `&department=eq.${encodeURIComponent(actor.department)}`;
+          }
+
+          const teams = (await sbFetch(cfg, `${query}&order=department.asc,team_name.asc`)) || [];
+          if (teams.length === 0) {
+            await tgSendSafe(cfg, {
+              chat_id: chatId,
+              text: '⚠️ لا توجد تيمات مسجلة في نطاق صلاحياتك لتعديل اسمها.',
+              reply_markup: getMainKeyboard(actor, tgId, cfg.ownerId)
+            });
+            return new Response('OK');
+          }
+
+          const inline_keyboard = teams.map(t => [
+            {
+              text: `${t.team_name} (${t.department})`,
+              callback_data: `rnteam_pick_${t.id}`
+            }
+          ]);
+
+          await tgSendSafe(cfg, {
+            chat_id: chatId,
+            text: '✏️ اختر **التيم** الذي تريد تعديل اسمه:',
+            parse_mode: 'Markdown',
+            reply_markup: { inline_keyboard }
+          });
+          return new Response('OK');
+        }
+
         if (text === '⚠️ تحذير غياب') {
           const issuer = await getUser(cfg, tgId);
           if (!canIssueWarnings(issuer, tgId, cfg.ownerId)) return new Response('OK');
@@ -1971,6 +2173,73 @@ export default {
             chat_id: chatId,
             text: 'اختر من القائمة بالأسفل أو اضغط /start للبدء 👇',
             reply_markup: getMainKeyboard(currentUser, tgId, cfg.ownerId)
+          });
+          return new Response('OK');
+        }
+
+        if (state.step === 'EDIT_FULL_NAME') {
+          const parts = text.split(/\s+/).filter(Boolean);
+          if (parts.length < 2) {
+            await tgSendSafe(cfg, {
+              chat_id: chatId,
+              text: '⚠️ من فضلك اكتب اسمك الثلاثي بشكل صحيح:'
+            });
+            return new Response('OK');
+          }
+          await clearState(cfg, tgId);
+          const updated = await sbFetch(cfg, `hp_users?telegram_id=eq.${tgId}&select=${USER_SELECT}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ full_name: text })
+          });
+          const u = updated && updated[0] ? updated[0] : currentUser;
+          await tgSendSafe(cfg, {
+            chat_id: chatId,
+            text: `✅ تم تحديث اسمك إلى **${text}**.`,
+            parse_mode: 'Markdown',
+            reply_markup: getMainKeyboard(u, tgId, cfg.ownerId)
+          });
+          return new Response('OK');
+        }
+
+        if (state.step === 'EDIT_PHONE') {
+          if (!/^[0-9+]{10,15}$/.test(text)) {
+            await tgSendSafe(cfg, {
+              chat_id: chatId,
+              text: '⚠️ رقم التليفون غير صحيح، اكتب الرقم بالأرقام فقط (مثال: 01012345678):'
+            });
+            return new Response('OK');
+          }
+          await clearState(cfg, tgId);
+          const updated = await sbFetch(cfg, `hp_users?telegram_id=eq.${tgId}&select=${USER_SELECT}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ phone: text })
+          });
+          const u = updated && updated[0] ? updated[0] : currentUser;
+          await tgSendSafe(cfg, {
+            chat_id: chatId,
+            text: `✅ تم تحديث رقم تليفونك إلى \`${text}\`.`,
+            parse_mode: 'Markdown',
+            reply_markup: getMainKeyboard(u, tgId, cfg.ownerId)
+          });
+          return new Response('OK');
+        }
+
+        if (state.step === 'RNTEAM_NEW_NAME') {
+          const { department, oldTeamName, leaderId } = state.data;
+          await clearState(cfg, tgId);
+
+          await renameTeamCascade(cfg, department, oldTeamName, text, leaderId);
+          const refreshedUser = await getUser(cfg, tgId);
+
+          await tgSendSafe(cfg, {
+            chat_id: chatId,
+            text:
+              `✅ **تم تغيير اسم التيم بنجاح!**\n` +
+              `• **الاسم القديم:** ${oldTeamName}\n` +
+              `• **الاسم الجديد:** ${text}\n` +
+              `• تم تحديث الاسم تلقائياً في سجل التيم وعند جميع الأعضاء المرتبطين به.`,
+            parse_mode: 'Markdown',
+            reply_markup: getMainKeyboard(refreshedUser || currentUser, tgId, cfg.ownerId)
           });
           return new Response('OK');
         }
