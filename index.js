@@ -1,3 +1,10 @@
+إليك كود Cloudflare Worker الكامل والنهائي لبوت Hult Prize BATU، مدمج فيه كافة الإضافات والتعديلات الأخيرة في نسخة واحدة جاهزة للنسخ والـ Deploy:
+ * ➕ إضافة عضو بالـ ID للأونر والأدمن لإضافة وتفعيل أي عضو مباشرة بالـ Telegram ID حتى لو لم يبدأ البوت بعد.
+ * 📩 إرسال شكوى أو اقتراح للأعضاء المفعّلين لإرسال شكاواهم/مقترحاتهم مباشرة للأونر والأدمن مع بياناتهم وزر إدارة سريع.
+ * 🔁 إعادة طلب تسجيل للحسابات قيد الانتظار (pending) أو الموقوفة (suspended) لإعادة إدخال البيانات وفتح طلب جديد.
+ * نقل العضو (🚚 نقل لتخصص / تيم) مقيد بالتيمات المسجلة فعلياً في hp_teams مع ربط قيادة التيم تلقائياً.
+ * النسخة الاحتياطية اليومية الكاملة (hp_users, hp_teams, hp_warnings) بتاريخ اليوم إلى قناة BACKUP_CHANNEL_ID (أو OWNER_ID) الساعة 12:00 منتصف الليل بتوقيت القاهرة (0 22 * * *) + أمر /backup للتجربة.
+ * مترجم رسائل الأخطاء بالعربي (translateErrorToArabic) وتعديل البيانات الشخصية (✏️ تعديل بياناتي) وتعديل اسم التيم حسب الرتبة.
 const DEPARTMENTS = {
   Startups: '🚀 Startups Team',
   Events: '🎯 Events Team',
@@ -486,7 +493,7 @@ function getMainKeyboard(user, tgId, ownerId) {
     return {
       keyboard: [
         [{ text: '🆔 الحصول على الـ ID الخاص بي' }],
-        [{ text: '🔄 تحديث حالة الحساب' }]
+        [{ text: '🔄 تحديث حالة الحساب' }, { text: '🔁 إعادة طلب تسجيل' }]
       ],
       resize_keyboard: true,
       is_persistent: true
@@ -495,7 +502,7 @@ function getMainKeyboard(user, tgId, ownerId) {
 
   const keyboard = [
     [{ text: '👤 بياناتي ورتبتي' }, { text: '✏️ تعديل بياناتي' }],
-    [{ text: '🆔 الحصول على الـ ID الخاص بي' }]
+    [{ text: '📩 إرسال شكوى أو اقتراح' }, { text: '🆔 الحصول على الـ ID الخاص بي' }]
   ];
 
   if (user.role === 'leader') {
@@ -517,9 +524,10 @@ function getMainKeyboard(user, tgId, ownerId) {
   }
 
   if (isAdminOrOwner(user, tgId, ownerId)) {
-    keyboard.push([{ text: '🔍 ربط بالاسم والبحث' }, { text: '🛠️ إدارة عضو / تيم' }]);
-    keyboard.push([{ text: '⚡ تفعيل / ترقية بالـ ID' }, { text: '⏳ طلبات الانتظار' }]);
-    keyboard.push([{ text: '📢 بث إعلان موجّه' }, { text: '📊 إحصائيات التخصصات' }]);
+    keyboard.push([{ text: '➕ إضافة عضو بالـ ID' }, { text: '🔍 ربط بالاسم والبحث' }]);
+    keyboard.push([{ text: '🛠️ إدارة عضو / تيم' }, { text: '⚡ تفعيل / ترقية بالـ ID' }]);
+    keyboard.push([{ text: '⏳ طلبات الانتظار' }, { text: '📢 بث إعلان موجّه' }]);
+    keyboard.push([{ text: '📊 إحصائيات التخصصات' }]);
   }
 
   return { keyboard, resize_keyboard: true, is_persistent: true };
@@ -813,6 +821,138 @@ export default {
               `اكتب الآن **الاسم الجديد للتيم**:`,
             parse_mode: 'Markdown'
           });
+          return new Response('OK');
+        }
+
+        if (data.startsWith('addid_year_')) {
+          const state = await getState(cfg, tgId);
+          if (!state || state.step !== 'ADD_BY_ID_YEAR') return new Response('OK');
+
+          const academic_year = data.replace('addid_year_', '');
+          await setState(cfg, tgId, 'ADD_BY_ID_DEPT', { ...state.data, academic_year });
+
+          const inline_keyboard = Object.entries(DEPARTMENTS).map(([key, label]) => [
+            { text: label, callback_data: `addid_dept_${key}` }
+          ]);
+
+          await tgCall(cfg, 'editMessageText', {
+            chat_id: chatId,
+            message_id: messageId,
+            text: '🏢 اختر **التخصص** للعضو:',
+            parse_mode: 'Markdown',
+            reply_markup: { inline_keyboard }
+          });
+          return new Response('OK');
+        }
+
+        if (data.startsWith('addid_dept_')) {
+          const state = await getState(cfg, tgId);
+          if (!state || state.step !== 'ADD_BY_ID_DEPT') return new Response('OK');
+
+          const department = data.replace('addid_dept_', '');
+          await setState(cfg, tgId, 'ADD_BY_ID_ROLE', { ...state.data, department });
+
+          await tgCall(cfg, 'editMessageText', {
+            chat_id: chatId,
+            message_id: messageId,
+            text: `🏢 التخصص: **${DEPARTMENTS[department]}**\n\n🎖️ اختر **الرتبة** لتفعيله بها مباشرة:`,
+            parse_mode: 'Markdown',
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: '✅ Member', callback_data: 'addid_role_member' }],
+                [
+                  { text: '⭐ Leader', callback_data: 'addid_role_leader' },
+                  { text: '🛡️ Supervisor', callback_data: 'addid_role_supervisor' }
+                ],
+                [
+                  { text: '👑 Head', callback_data: 'addid_role_head' },
+                  { text: '⚙️ Admin', callback_data: 'addid_role_admin' }
+                ]
+              ]
+            }
+          });
+          return new Response('OK');
+        }
+
+        if (data.startsWith('addid_role_')) {
+          const state = await getState(cfg, tgId);
+          if (!state || state.step !== 'ADD_BY_ID_ROLE') return new Response('OK');
+
+          const role = data.replace('addid_role_', '');
+          const { targetId, full_name, phone, academic_year, department } = state.data;
+
+          if (role === 'leader' || role === 'supervisor') {
+            await setState(cfg, tgId, 'ADD_BY_ID_TEAM', { ...state.data, role });
+            await tgCall(cfg, 'editMessageText', {
+              chat_id: chatId,
+              message_id: messageId,
+              text: `🎖️ الرتبة: **${ROLES_AR[role]}**\n\nاكتب الآن **اسم التيم** الخاص به:`,
+              parse_mode: 'Markdown'
+            });
+            return new Response('OK');
+          }
+
+          await clearState(cfg, tgId);
+          const deptHeadId = role === 'head' ? targetId : await findDeptHeadId(cfg, department);
+          const teamName =
+            role === 'head' ? `${department} Head` : role === 'admin' ? 'High Board' : 'Unassigned';
+
+          const inserted = await sbFetch(cfg, `hp_users?select=${USER_SELECT}`, {
+            method: 'POST',
+            prefer: 'resolution=merge-duplicates,return=representation',
+            body: JSON.stringify({
+              telegram_id: targetId,
+              username: '',
+              full_name,
+              phone,
+              academic_year,
+              department,
+              team_name: teamName,
+              head_id: deptHeadId,
+              role,
+              status: 'active',
+              warnings_count: 0
+            })
+          });
+
+          if (role === 'head') {
+            await linkDepartmentToHead(cfg, department, targetId);
+          }
+
+          const u = inserted && inserted[0] ? inserted[0] : null;
+          const adminUser = await getUser(cfg, tgId);
+
+          await tgCall(cfg, 'editMessageText', {
+            chat_id: chatId,
+            message_id: messageId,
+            text:
+              `✅ **تمت إضافة وتفعيل العضو بنجاح!**\n\n` +
+              `• **الاسم:** ${full_name}\n` +
+              `• **الـ ID:** \`${targetId}\`\n` +
+              `• **التخصص:** ${DEPARTMENTS[department]}\n` +
+              `• **الرتبة:** ${ROLES_AR[role]}`,
+            parse_mode: 'Markdown'
+          });
+
+          if (u) {
+            await tgSendSafe(cfg, {
+              chat_id: targetId,
+              text:
+                `🎉 **أهلاً بك يا ${full_name} في Hult Prize BATU!**\n\n` +
+                `تم تسجيلك وتفعيل حسابك بواسطة الإدارة:\n` +
+                `• **التخصص:** ${DEPARTMENTS[department]}\n` +
+                `• **الرتبة:** ${ROLES_AR[role]}\n\n` +
+                `اضغط /start لفتح قائمتك مباشرة 👇`,
+              parse_mode: 'Markdown',
+              reply_markup: getMainKeyboard(u, targetId, cfg.ownerId)
+            });
+          } else if (adminUser) {
+            await tgSendSafe(cfg, {
+              chat_id: chatId,
+              text: 'تم الحفظ في قاعدة البيانات بنجاح.',
+              reply_markup: getMainKeyboard(adminUser, tgId, cfg.ownerId)
+            });
+          }
           return new Response('OK');
         }
 
@@ -1900,6 +2040,53 @@ export default {
           return new Response('OK');
         }
 
+        if (text === '🔁 إعادة طلب تسجيل') {
+          const user = await getUser(cfg, tgId);
+          if (user && user.status === 'active') {
+            await tgSendSafe(cfg, {
+              chat_id: chatId,
+              text: '✅ حسابك مفعّل بالفعل في Hult Prize BATU، لا تحتاج لإعادة التسجيل.',
+              reply_markup: getMainKeyboard(user, tgId, cfg.ownerId)
+            });
+            return new Response('OK');
+          }
+
+          await setState(cfg, tgId, 'FULL_NAME', {});
+          await tgSendSafe(cfg, {
+            chat_id: chatId,
+            text:
+              '🔁 **إعادة طلب تسجيل جديد — Hult Prize BATU**\n\n' +
+              'من فضلك اكتب **اسمك الثلاثي** بالكامل للبدء من جديد:',
+            parse_mode: 'Markdown',
+            reply_markup: getMainKeyboard(user, tgId, cfg.ownerId)
+          });
+          return new Response('OK');
+        }
+
+        if (text === '📩 إرسال شكوى أو اقتراح') {
+          const user = await getUser(cfg, tgId);
+          if (!user || user.status !== 'active') {
+            await tgSendSafe(cfg, {
+              chat_id: chatId,
+              text: '⚠️ هذه الميزة متاحة للأعضاء المفعّلين فقط. يمكنك استخدام زر **🔁 إعادة طلب تسجيل** أو **🔄 تحديث حالة الحساب**.',
+              parse_mode: 'Markdown',
+              reply_markup: getMainKeyboard(user, tgId, cfg.ownerId)
+            });
+            return new Response('OK');
+          }
+
+          await setState(cfg, tgId, 'SEND_COMPLAINT', {});
+          await tgSendSafe(cfg, {
+            chat_id: chatId,
+            text:
+              '📩 **إرسال شكوى أو اقتراح للإدارة**\n\n' +
+              'اكتب الآن نص الشكوى أو المقترح بوضوح في رسالة واحدة، وسيتم إرساله مباشرة للأونر والأدمن:',
+            parse_mode: 'Markdown',
+            reply_markup: getMainKeyboard(user, tgId, cfg.ownerId)
+          });
+          return new Response('OK');
+        }
+
         if (text === '👤 بياناتي ورتبتي') {
           const user = await getUser(cfg, tgId);
           if (!user || user.status !== 'active') return new Response('OK');
@@ -2016,6 +2203,20 @@ export default {
             text: '✏️ اختر **التيم** الذي تريد تعديل اسمه:',
             parse_mode: 'Markdown',
             reply_markup: { inline_keyboard }
+          });
+          return new Response('OK');
+        }
+
+        if (text === '➕ إضافة عضو بالـ ID') {
+          const admin = await getUser(cfg, tgId);
+          if (!isAdminOrOwner(admin, tgId, cfg.ownerId)) return new Response('OK');
+
+          await setState(cfg, tgId, 'ADD_BY_ID_ASK_ID', {});
+          await tgSendSafe(cfg, {
+            chat_id: chatId,
+            text: '➕ **إضافة وتفعيل عضو جديد بالـ ID**\n\nأرسل الآن **الـ Telegram ID** الخاص بالعضو:',
+            parse_mode: 'Markdown',
+            reply_markup: getMainKeyboard(admin, tgId, cfg.ownerId)
           });
           return new Response('OK');
         }
@@ -2387,6 +2588,188 @@ export default {
             text: 'اختر من القائمة بالأسفل أو اضغط /start للبدء 👇',
             reply_markup: getMainKeyboard(currentUser, tgId, cfg.ownerId)
           });
+          return new Response('OK');
+        }
+
+        if (state.step === 'SEND_COMPLAINT') {
+          await clearState(cfg, tgId);
+          const sender = currentUser || (await getUser(cfg, tgId));
+
+          await notifyAdminsAndOwner(
+            cfg,
+            `📩 **شكوى / مقترح جديد من عضو:**\n\n` +
+              `• **الاسم:** ${sender ? sender.full_name : msg.from.first_name || 'غير معروف'}\n` +
+              `• **التليفون:** \`${sender ? sender.phone : 'غير مسجل'}\`\n` +
+              `• **التخصص:** ${sender && DEPARTMENTS[sender.department] ? DEPARTMENTS[sender.department] : sender?.department || 'غير محدد'}\n` +
+              `• **التيم:** ${sender ? sender.team_name : 'غير محدد'}\n` +
+              `• **الـ ID:** \`${tgId}\`\n\n` +
+              `📝 **النص:**\n${text}`,
+            {
+              inline_keyboard: [
+                [{ text: '🛠️ فتح إدارة العضو', callback_data: `mgmt_pick_${tgId}` }]
+              ]
+            }
+          );
+
+          await tgSendSafe(cfg, {
+            chat_id: chatId,
+            text: '✅ تم إرسال شكواك/مقترحك إلى الإدارة بنجاح، وسيتم مراجعته.',
+            reply_markup: getMainKeyboard(sender, tgId, cfg.ownerId)
+          });
+          return new Response('OK');
+        }
+
+        if (state.step === 'ADD_BY_ID_ASK_ID') {
+          const targetId = Number(text);
+          if (!targetId) {
+            await tgSendSafe(cfg, { chat_id: chatId, text: '⚠️ أرسل رقم Telegram ID صحيح (أرقام فقط):' });
+            return new Response('OK');
+          }
+
+          const existing = await getUser(cfg, targetId);
+          if (existing) {
+            await clearState(cfg, tgId);
+            await tgSendSafe(cfg, {
+              chat_id: chatId,
+              text:
+                `ℹ️ **هذا الـ ID مسجل بالفعل في النظام:**\n` +
+                `• **الاسم:** ${existing.full_name}\n` +
+                `• **التليفون:** \`${existing.phone}\`\n` +
+                `• **التخصص:** ${DEPARTMENTS[existing.department] || existing.department}\n` +
+                `• **الرتبة:** ${ROLES_AR[existing.role]} (${existing.status})\n\n` +
+                `اختر إجراءً مباشراً له:`,
+              parse_mode: 'Markdown',
+              reply_markup: {
+                inline_keyboard: [
+                  [{ text: '✅ تفعيل كـ Member', callback_data: `approve_${targetId}_member` }],
+                  [
+                    { text: '⭐ Leader', callback_data: `promote_${targetId}_leader` },
+                    { text: '🛡️ Supervisor', callback_data: `promote_${targetId}_supervisor` }
+                  ],
+                  [
+                    { text: '👑 Head', callback_data: `promote_${targetId}_head` },
+                    { text: '⚙️ Admin', callback_data: `promote_${targetId}_admin` }
+                  ]
+                ]
+              }
+            });
+            return new Response('OK');
+          }
+
+          await setState(cfg, tgId, 'ADD_BY_ID_NAME', { targetId });
+          await tgSendSafe(cfg, {
+            chat_id: chatId,
+            text: `🆔 الـ ID: \`${targetId}\`\n\n✍️ اكتب الآن **الاسم الثلاثي** للعضو:`,
+            parse_mode: 'Markdown'
+          });
+          return new Response('OK');
+        }
+
+        if (state.step === 'ADD_BY_ID_NAME') {
+          const parts = text.split(/\s+/).filter(Boolean);
+          if (parts.length < 2) {
+            await tgSendSafe(cfg, { chat_id: chatId, text: '⚠️ اكتب الاسم الثلاثي بشكل صحيح:' });
+            return new Response('OK');
+          }
+          await setState(cfg, tgId, 'ADD_BY_ID_PHONE', { ...state.data, full_name: text });
+          await tgSendSafe(cfg, {
+            chat_id: chatId,
+            text: '📱 اكتب الآن **رقم تليفون العضو** (مثال: 01012345678):',
+            parse_mode: 'Markdown'
+          });
+          return new Response('OK');
+        }
+
+        if (state.step === 'ADD_BY_ID_PHONE') {
+          if (!/^[0-9+]{10,15}$/.test(text)) {
+            await tgSendSafe(cfg, {
+              chat_id: chatId,
+              text: '⚠️ رقم التليفون غير صحيح، اكتب الرقم بالأرقام فقط (مثال: 01012345678):'
+            });
+            return new Response('OK');
+          }
+          await setState(cfg, tgId, 'ADD_BY_ID_YEAR', { ...state.data, phone: text });
+          await tgSendSafe(cfg, {
+            chat_id: chatId,
+            text: '🎓 اختر **الفرقة الدراسية** للعضو:',
+            parse_mode: 'Markdown',
+            reply_markup: {
+              inline_keyboard: [
+                [
+                  { text: 'الفرقة الأولى', callback_data: 'addid_year_1' },
+                  { text: 'الفرقة الثانية', callback_data: 'addid_year_2' }
+                ],
+                [
+                  { text: 'الفرقة الثالثة', callback_data: 'addid_year_3' },
+                  { text: 'الفرقة الرابعة', callback_data: 'addid_year_4' }
+                ]
+              ]
+            }
+          });
+          return new Response('OK');
+        }
+
+        if (state.step === 'ADD_BY_ID_TEAM') {
+          const { targetId, full_name, phone, academic_year, department, role } = state.data;
+          const teamName = text.trim();
+          await clearState(cfg, tgId);
+
+          const deptHeadId = await findDeptHeadId(cfg, department);
+
+          const inserted = await sbFetch(cfg, `hp_users?select=${USER_SELECT}`, {
+            method: 'POST',
+            prefer: 'resolution=merge-duplicates,return=representation',
+            body: JSON.stringify({
+              telegram_id: targetId,
+              username: '',
+              full_name,
+              phone,
+              academic_year,
+              department,
+              team_name: teamName,
+              head_id: deptHeadId,
+              role,
+              status: 'active',
+              warnings_count: 0
+            })
+          });
+
+          await syncTeamHierarchy(cfg, {
+            department,
+            teamName,
+            leaderId: role === 'leader' ? targetId : null,
+            supervisorId: role === 'supervisor' ? targetId : null,
+            headId: deptHeadId
+          });
+
+          const u = inserted && inserted[0] ? inserted[0] : null;
+          await tgSendSafe(cfg, {
+            chat_id: chatId,
+            text:
+              `✅ **تمت إضافة وتفعيل العضو بنجاح!**\n\n` +
+              `• **الاسم:** ${full_name}\n` +
+              `• **الـ ID:** \`${targetId}\`\n` +
+              `• **التخصص:** ${DEPARTMENTS[department]}\n` +
+              `• **التيم:** ${teamName}\n` +
+              `• **الرتبة:** ${ROLES_AR[role]}`,
+            parse_mode: 'Markdown',
+            reply_markup: getMainKeyboard(currentUser, tgId, cfg.ownerId)
+          });
+
+          if (u) {
+            await tgSendSafe(cfg, {
+              chat_id: targetId,
+              text:
+                `🎉 **أهلاً بك يا ${full_name} في Hult Prize BATU!**\n\n` +
+                `تم تسجيلك وتفعيل حسابك بواسطة الإدارة:\n` +
+                `• **التخصص:** ${DEPARTMENTS[department]}\n` +
+                `• **التيم:** ${teamName}\n` +
+                `• **الرتبة:** ${ROLES_AR[role]}\n\n` +
+                `اضغط /start لفتح قائمتك مباشرة 👇`,
+              parse_mode: 'Markdown',
+              reply_markup: getMainKeyboard(u, targetId, cfg.ownerId)
+            });
+          }
           return new Response('OK');
         }
 
@@ -2863,7 +3246,8 @@ export default {
           if (!targetUser) {
             await tgSendSafe(cfg, {
               chat_id: chatId,
-              text: '❌ هذا الـ ID غير مسجل في البوت بعد. اطلب منه يضغط /start الأول.'
+              text: '❌ هذا الـ ID غير مسجل في البوت بعد. يمكنك إضافته مباشرة من زر **➕ إضافة عضو بالـ ID**.',
+              parse_mode: 'Markdown'
             });
             return new Response('OK');
           }
@@ -2972,3 +3356,4 @@ export default {
     return new Response('OK', { status: 200 });
   }
 };
+
