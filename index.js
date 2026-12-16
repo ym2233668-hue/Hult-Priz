@@ -23,8 +23,72 @@ function getConfig(env) {
     botToken: (env.BOT_TOKEN || '').trim(),
     sbUrl: (env.SUPABASE_URL || '').trim().replace(/\/+$/, ''),
     sbKey: (env.SUPABASE_SERVICE_KEY || '').trim(),
-    ownerId: Number((env.OWNER_ID || '0').trim())
+    ownerId: Number((env.OWNER_ID || '0').trim()),
+    backupChannelId: (env.BACKUP_CHANNEL_ID || '').trim()
   };
+}
+
+function translateErrorToArabic(rawError) {
+  const msg = String(rawError || '');
+  const lower = msg.toLowerCase();
+
+  if (
+    lower.includes('23505') ||
+    lower.includes('duplicate key') ||
+    lower.includes('already exists') ||
+    lower.includes('unique constraint')
+  ) {
+    if (lower.includes('team_name') || lower.includes('hp_teams')) {
+      return '⚠️ اسم التيم مكرر بالفعل في هذا التخصص، اختر اسماً آخر.';
+    }
+    if (lower.includes('phone')) {
+      return '⚠️ رقم التليفون هذا مسجل مسبقاً.';
+    }
+    if (lower.includes('full_name') || lower.includes('name')) {
+      return '⚠️ الاسم مكرر بالفعل، اكتب اسماً مميزاً أو ثلاثياً أوضح.';
+    }
+    return '⚠️ هذا الاسم أو البيان مكرر ومسجل بالفعل.';
+  }
+
+  if (
+    lower.includes('42501') ||
+    lower.includes('row-level security') ||
+    lower.includes('permission denied') ||
+    msg.includes('(401)') ||
+    msg.includes('(403)')
+  ) {
+    return '⚠️ لا توجد صلاحية كافية لإتمام هذه العملية حالياً.';
+  }
+
+  if (
+    lower.includes('23502') ||
+    lower.includes('null value') ||
+    lower.includes('invalid input syntax') ||
+    lower.includes('22p02')
+  ) {
+    return '⚠️ هناك بيانات ناقصة أو بصيغة غير صحيحة، راجع ما أدخلته وأعد المحاولة.';
+  }
+
+  if (
+    lower.includes('fetch failed') ||
+    lower.includes('network') ||
+    lower.includes('timeout') ||
+    lower.includes('econnreset') ||
+    msg.includes('(502)') ||
+    msg.includes('(503)') ||
+    msg.includes('(504)')
+  ) {
+    return '⚠️ تعذر الاتصال بالخادم مؤقتاً، حاول مرة أخرى بعد قليل.';
+  }
+
+  if (lower.includes('message is too long')) {
+    return '⚠️ طول الرسالة تجاوز الحد المسموح في تليجرام.';
+  }
+  if (lower.includes("can't parse entities")) {
+    return '⚠️ حدث خطأ في تنسيق نص الرسالة، حاول مرة أخرى بدون رموز خاصة زائدة.';
+  }
+
+  return '⚠️ حدث خطأ غير متوقع أثناء تنفيذ العملية، حاول مرة أخرى.';
 }
 
 async function sbFetch(cfg, path, options = {}) {
@@ -153,6 +217,53 @@ async function sendInBatches(cfg, chatIds, buildPayload, batchSize = 15, delayMs
   }
 
   return sentCount;
+}
+
+async function sendBackupDocument(cfg) {
+  const targetChatId = cfg.backupChannelId || (cfg.ownerId ? String(cfg.ownerId) : '');
+  if (!targetChatId || !cfg.botToken) return { ok: false, description: 'Missing target chat or bot token' };
+
+  const [users, teams, warnings] = await Promise.all([
+    sbFetch(cfg, `hp_users?select=${USER_SELECT}&order=telegram_id.asc`),
+    sbFetch(cfg, 'hp_teams?select=id,department,team_name,leader_id,supervisor_id,head_id&order=id.asc'),
+    sbFetch(
+      cfg,
+      'hp_warnings?select=id,target_telegram_id,issued_by_telegram_id,department,team_name,warning_level,reason,created_at&order=id.asc'
+    )
+  ]);
+
+  const todayDate = new Date().toISOString().slice(0, 10);
+  const backupPayload = {
+    exported_at: new Date().toISOString(),
+    date: todayDate,
+    counts: {
+      users: (users || []).length,
+      teams: (teams || []).length,
+      warnings: (warnings || []).length
+    },
+    hp_users: users || [],
+    hp_teams: teams || [],
+    hp_warnings: warnings || []
+  };
+
+  const jsonBytes = new TextEncoder().encode(JSON.stringify(backupPayload, null, 2));
+  const form = new FormData();
+  form.append('chat_id', targetChatId);
+  form.append(
+    'caption',
+    `💾 نسخة احتياطية كاملة — Hult Prize BATU\n📅 التاريخ: ${todayDate}\n👥 الأعضاء: ${backupPayload.counts.users} | 📌 التيمات: ${backupPayload.counts.teams} | ⚠️ التحذيرات: ${backupPayload.counts.warnings}`
+  );
+  form.append(
+    'document',
+    new Blob([jsonBytes], { type: 'application/json' }),
+    `hult-prize-backup-${todayDate}.json`
+  );
+
+  const res = await fetch(`https://api.telegram.org/bot${cfg.botToken}/sendDocument`, {
+    method: 'POST',
+    body: form
+  });
+  return res.json();
 }
 
 function isAdminOrOwner(user, tgId, ownerId) {
@@ -552,6 +663,11 @@ async function applyAbsenceWarning(cfg, issuer, targetUser, reason) {
 }
 
 export default {
+  async scheduled(event, env, ctx) {
+    const cfg = getConfig(env);
+    ctx.waitUntil(sendBackupDocument(cfg));
+  },
+
   async fetch(request, env) {
     const url = new URL(request.url);
     const cfg = getConfig(env);
@@ -576,7 +692,8 @@ export default {
               hasBotToken: Boolean(cfg.botToken),
               hasSupabaseUrl: Boolean(cfg.sbUrl),
               hasSupabaseKey: Boolean(cfg.sbKey),
-              ownerId: cfg.ownerId
+              ownerId: cfg.ownerId,
+              hasBackupChannelId: Boolean(cfg.backupChannelId)
             },
             telegramResponse: result
           },
@@ -595,7 +712,7 @@ export default {
     try {
       update = await request.json();
     } catch {
-      return new Response('Invalid JSON', { status: 400 });
+      return new Response('⚠️ تعذر قراءة البيانات المرسلة للخادم.', { status: 400 });
     }
 
     const chatId = update?.message?.chat?.id || update?.callback_query?.message?.chat?.id;
@@ -1037,13 +1154,97 @@ export default {
           const targetId = Number(parts[2]);
           const newDept = parts[3];
 
-          await setState(cfg, tgId, 'MGMT_MOVE_TEAM', { targetId, newDept });
+          const teams =
+            (await sbFetch(
+              cfg,
+              `hp_teams?department=eq.${encodeURIComponent(newDept)}&select=id,team_name&order=team_name.asc`
+            )) || [];
+
+          if (teams.length === 0) {
+            await clearState(cfg, tgId);
+            await tgCall(cfg, 'editMessageText', {
+              chat_id: chatId,
+              message_id: messageId,
+              text:
+                `⚠️ لا توجد تيمات مسجلة في تخصص **${DEPARTMENTS[newDept]}** حالياً.\n` +
+                `لا يمكن نقل العضو إلا لتيم مسجل مسبقاً في النظام.`,
+              parse_mode: 'Markdown'
+            });
+            return new Response('OK');
+          }
+
+          await setState(cfg, tgId, 'MGMT_MOVE_TEAM_PICK', { targetId, newDept });
+
+          const inline_keyboard = teams.map(t => [
+            {
+              text: `📌 ${t.team_name}`,
+              callback_data: `mgmt_moveteam_${targetId}_${t.id}`
+            }
+          ]);
+
           await tgCall(cfg, 'editMessageText', {
             chat_id: chatId,
             message_id: messageId,
-            text: `🏢 التخصص الجديد: **${DEPARTMENTS[newDept]}**\n\nاكتب الآن **اسم التيم الجديد**:`,
-            parse_mode: 'Markdown'
+            text: `🏢 التخصص الجديد: **${DEPARTMENTS[newDept]}**\n\nاختر **التيم المسجل** لنقل العضو إليه:`,
+            parse_mode: 'Markdown',
+            reply_markup: { inline_keyboard }
           });
+          return new Response('OK');
+        }
+
+        if (data.startsWith('mgmt_moveteam_')) {
+          const admin = await getUser(cfg, tgId);
+          if (!isAdminOrOwner(admin, tgId, cfg.ownerId)) return new Response('OK');
+
+          const parts = data.split('_');
+          const targetId = Number(parts[2]);
+          const teamId = Number(parts[3]);
+          await clearState(cfg, tgId);
+
+          const rows = await sbFetch(
+            cfg,
+            `hp_teams?id=eq.${teamId}&select=id,department,team_name,leader_id,supervisor_id,head_id&limit=1`
+          );
+          const team = rows && rows[0] ? rows[0] : null;
+          if (!team) {
+            await tgCall(cfg, 'editMessageText', {
+              chat_id: chatId,
+              message_id: messageId,
+              text: '⚠️ هذا التيم غير مسجل أو تم حذفه، لم يتم نقل العضو.'
+            });
+            return new Response('OK');
+          }
+
+          const resolvedHeadId = team.head_id || (await findDeptHeadId(cfg, team.department));
+
+          const updated = await sbFetch(cfg, `hp_users?telegram_id=eq.${targetId}&select=${USER_SELECT}`, {
+            method: 'PATCH',
+            body: JSON.stringify({
+              department: team.department,
+              team_name: team.team_name,
+              leader_id: team.leader_id || null,
+              supervisor_id: team.supervisor_id || null,
+              head_id: resolvedHeadId || null
+            })
+          });
+
+          if (updated && updated[0]) {
+            const u = updated[0];
+            await tgCall(cfg, 'editMessageText', {
+              chat_id: chatId,
+              message_id: messageId,
+              text:
+                `✅ تم نقل **${u.full_name}** إلى **${DEPARTMENTS[team.department]}** — تيم **${team.team_name}**،\n` +
+                `وتم ربطه تلقائياً بقيادة التيم المسجلة.`,
+              parse_mode: 'Markdown'
+            });
+            await tgSendSafe(cfg, {
+              chat_id: targetId,
+              text: `🚚 تم نقلك إلى تخصص **${DEPARTMENTS[team.department]}** — تيم **${team.team_name}**.`,
+              parse_mode: 'Markdown',
+              reply_markup: getMainKeyboard(u, targetId, cfg.ownerId)
+            });
+          }
           return new Response('OK');
         }
 
@@ -1559,6 +1760,18 @@ export default {
         const msg = update.message;
         const tgId = msg.from.id;
         const text = msg.text.trim();
+
+        if (text === '/backup' && cfg.ownerId && tgId === cfg.ownerId) {
+          const result = await sendBackupDocument(cfg);
+          await tgSendSafe(cfg, {
+            chat_id: chatId,
+            text:
+              result && result.ok
+                ? `✅ تم إرسال النسخة الاحتياطية بنجاح إلى القناة (${cfg.backupChannelId || cfg.ownerId}).`
+                : '⚠️ تعذر إرسال ملف النسخة الاحتياطية، تأكد من إضافة البوت كمشرف في القناة وصحة المعرف.'
+          });
+          return new Response('OK');
+        }
 
         if (text === '/start') {
           await clearState(cfg, tgId);
@@ -2362,35 +2575,36 @@ export default {
           return new Response('OK');
         }
 
-        if (state.step === 'MGMT_MOVE_TEAM') {
+        if (state.step === 'MGMT_MOVE_TEAM_PICK') {
           const { targetId, newDept } = state.data;
-          const newTeam = text;
-          await clearState(cfg, tgId);
+          const teams =
+            (await sbFetch(
+              cfg,
+              `hp_teams?department=eq.${encodeURIComponent(newDept)}&select=id,team_name&order=team_name.asc`
+            )) || [];
 
-          const deptHeadId = await findDeptHeadId(cfg, newDept);
-          const updated = await sbFetch(cfg, `hp_users?telegram_id=eq.${targetId}&select=${USER_SELECT}`, {
-            method: 'PATCH',
-            body: JSON.stringify({
-              department: newDept,
-              team_name: newTeam,
-              head_id: deptHeadId
-            })
-          });
-
-          if (updated && updated[0]) {
-            const u = updated[0];
+          if (teams.length === 0) {
+            await clearState(cfg, tgId);
             await tgSendSafe(cfg, {
               chat_id: chatId,
-              text: `✅ تم نقل **${u.full_name}** إلى **${DEPARTMENTS[newDept]}** — تيم **${newTeam}**.`,
-              parse_mode: 'Markdown'
+              text: '⚠️ لا توجد تيمات مسجلة في هذا التخصص، لا يمكن إتمام النقل.'
             });
-            await tgSendSafe(cfg, {
-              chat_id: targetId,
-              text: `🚚 تم نقلك إلى تخصص **${DEPARTMENTS[newDept]}** — تيم **${newTeam}**.`,
-              parse_mode: 'Markdown',
-              reply_markup: getMainKeyboard(u, targetId, cfg.ownerId)
-            });
+            return new Response('OK');
           }
+
+          const inline_keyboard = teams.map(t => [
+            {
+              text: `📌 ${t.team_name}`,
+              callback_data: `mgmt_moveteam_${targetId}_${t.id}`
+            }
+          ]);
+
+          await tgSendSafe(cfg, {
+            chat_id: chatId,
+            text: '⚠️ يرجى اختيار **تيم مسجل** من الأزرار التالية فقط (لن يتم النقل بكتابة اسم غير مسجل):',
+            parse_mode: 'Markdown',
+            reply_markup: { inline_keyboard }
+          });
           return new Response('OK');
         }
 
@@ -2750,7 +2964,7 @@ export default {
       if (chatId && cfg.botToken) {
         await tgSendSafe(cfg, {
           chat_id: chatId,
-          text: `⚠️ خطأ تقني: ${err.message}`
+          text: translateErrorToArabic(err && err.message ? err.message : err)
         });
       }
     }
